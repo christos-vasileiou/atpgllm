@@ -134,3 +134,62 @@ The curriculum mirrors the digital one, where SFT on verified traces is followed
 2. Build ngspice (or Xyce) on juno, simulate one ASAP7 inverter and one NAND2 from the CDL with the BSIM-CMG models, and compare against HSPICE.
 3. Write the Stage 0 defect injector for one cell family, produce its detection table, and check a few entries by hand.
 4. Decide on Stage 1 after G1, G3, G4 (as a screen) and G5 have answers.
+
+**13. Revision of 10 November 2026**
+
+This section records decisions the user took on 10 November 2026, after a review of the digital graph modality and of this plan. Where it differs from sections 2, 3, 6 and 12, this section holds.
+
+*Decisions.*
+
+1. Stage 1 uses SKY130, with HSPICE as the simulator. SKY130 has statistical device models and a digital cell library, so a mixed-signal design can later stay in one process.
+2. Gate G1 (training a 30B MoE across nodes) is no longer a condition for analog work. Stage 1 blocks hold 10 to 100 devices and fit the 8B model the digital tasks train today. G1 remains a question for the MoE work only.
+3. Iteration starts outside the model. A numeric optimizer around the simulator tunes amplitudes, frequencies and times, and the language model chooses the analysis, the nodes and the waveform family. Gate G3 (the model repairs its own failed attempt) therefore stops blocking Stage 1. It still decides whether the model can take over the loop later.
+4. The surrogate of gate G4 is the detection head of the device graph encoder (phase A3 below), so one model serves as encoder and as reward screen.
+
+The decision rule of section 2 becomes: commit to Stage 1 when G5 passes. G3 and G4 decide how much of the search the model and the surrogate take over.
+
+*What carries over from the digital graph modality.* The gate-level DAG encoder, its weights and its labels do not carry over, because an analog circuit has feedback, bidirectional devices and continuous values. The contract carries over. A trunk runs once per circuit, a small head is conditioned on one perturbation (a fault or a defect), graph vectors are attached to the tokens that name a net or a device, every stage has a check with a pass rule fixed before the run, and labels come from simulating the whole circuit.
+
+The contract has two sweeps. A forward quantity says how a stimulus sets the state at a site, and a backward quantity says how a change at that site reaches an output. Detection needs both. In digital test these are controllability and observability. In SPICE they are the operating point and the adjoint sensitivity. The same pair composes across a boundary between an analog and a digital block, which is what the mixed-signal stage needs.
+
+*Representation.* Devices and nets are two node types, and each edge carries the terminal it attaches to. A standard cell and a transistor then share one graph format. Node features are the simulated operating point of each device (region, bias voltages and currents, transconductance). Layout enters the same graph as extracted parasitic elements and as edges between adjacent nets weighted by critical area, which define the bridge defects and their likelihoods. Geometry and images stay out at first.
+
+*The simulator in three roles.*
+
+| Role | Analyses | What it gives |
+|---|---|---|
+| Guide | operating point, DC sensitivity, noise or adjoint AC | how strongly a small change at each device shows at each output. These become node features and pretraining labels, at one run per circuit. They are first order, so they rank defects and do not decide detection, because a hard short moves the operating point. |
+| Verifier | defect injection with Monte Carlo bands | detection and yield loss for one defect under one test. This is the label and the reward. |
+| Search | a numeric optimizer around the simulator | the numbers of a stimulus once the model has chosen its form |
+
+*Central data object.* For each circuit, a detection matrix of defects against a fixed battery of candidate tests, with the fault-free band of every test. SFT targets (set cover), rewards, encoder labels and the surrogate then read from this table, as the v4 dataset and the fast simulator serve the digital tasks. Stimuli outside the battery come later (phase A5).
+
+*Phases.* Each pass rule is fixed before its run.
+
+| Phase | Work | Pass rule |
+|---|---|---|
+| A0 | Simulator setup and the defect injector | Labels agree across two simulators on a sample, and throughput meets the target |
+| A1 | Stage 0 of section 3: defects inside ASAP7 cells under digital stimulus | Detection tables checked by hand, and the digital tool consumes them unchanged |
+| A2 | Battery and detection matrix on small SKY130 blocks, with DC tests first, then AC, then transient | Random choice and greedy set cover measured on held-out topologies |
+| A3 | Device graph trunk and defect head, no language model | Beats ranking by sensitivity alone on held-out topologies, by a margin set in advance |
+| A4 | SFT on set cover programs, with the head's output as text first and as graph vectors second | Beats random choice from the battery at equal test time |
+| A5 | Stimuli outside the battery with the optimizer, then RL | Detects defects that the battery misses |
+
+A2 decides the framing. If greedy cover over the battery already reaches nearly full coverage at low cost, the task is to predict the matrix for unseen circuits and not to invent stimuli.
+
+*Mixed signal (Stage 2).* The new object is the boundary, where a code sets a voltage or a voltage against a threshold sets a bit. Stage 0 is already the first mixed problem, an analog defect under a digital test. The next step is a block with one boundary, such as an R-2R DAC with its decoder or a comparator with logic, simulated flat in SKY130 so that no co-simulation is needed. Hierarchy, behavioural models and access structures follow. The digital encoder must first be invariant to the cell library, because it was trained on ASAP7 cells. The route depends on two results. If Granite uses graph vectors (gate G3 of the BRIDGES re-test) and A3 passes, one graph with two trunks and boundary adapters is built. If only text hints work, each domain's graph model is a proposer tool and Granite orchestrates. If neither works, the graph models stay as standalone generators and surrogates.
+
+*Facts checked on 10 November 2026 from eng-tamale3.*
+
+- The license server `1700@engdmv` serves 50 `hspice` seats and 300 `primesim` seats. None was in use.
+- The same server lists 50 seats each of `custom_fault` and `custom_fault_gui`, the PrimeSim Custom Fault features that section 9 named as an option if licensed. The binary was not located. The 2024 `primesim` and `hspice` directories under `/proj/cad/synopsys/synopsys_2024` are not readable from this account, and juno's module was not checked in a login shell.
+- `/proj/cad/library/SKY_130` holds only the container recipes of foss-asic-tools. The PDK itself is not on disk and has to be fetched.
+- HSPICE O-2018.09 is installed locally, and juno has W-2024.09.
+- Not tested: whether HSPICE reads the open SKY130 device models, including their mismatch parameters. They are distributed for ngspice. This is the first thing A0 has to settle. If it fails, the fallback is ngspice or Xyce for SKY130 and HSPICE for the ASAP7 cells.
+
+*First steps, replacing section 12.*
+
+1. Fetch SKY130 (the location is the user's choice). Run one nMOS and one pMOS DC sweep and one mismatch Monte Carlo run in HSPICE, and compare a sample against ngspice.
+2. Locate the `custom_fault` binary. If it runs, compare its defect list on one OTA with our own injector's list before deciding which to use.
+3. Write the Stage 0 defect injector for one cell family, produce its detection table, and check a few entries by hand.
+4. Choose the first ten Stage 1 topologies and the DC test battery for phase A2.
