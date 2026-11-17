@@ -380,7 +380,7 @@ def run_graph_only(args) -> None:
 
     from atpgllm.graph.gate_features import GateAttributeVocab
     from atpgllm.graph.scripts.build_retest_labels import _netlist
-    from atpgllm.graph.scripts.train_retest import ProblemGraphs, RetestGraphModel, load_split
+    from atpgllm.graph.scripts.train_retest import ProblemGraphs, build_model_from_args, load_split
     from atpgllm.training._paths import DEFAULT_SIM_CONFIG
 
     records = cs.load_records(args.limit)
@@ -391,8 +391,7 @@ def run_graph_only(args) -> None:
     a = state["args"]
     gate_funcs = json.loads(open(DEFAULT_SIM_CONFIG, encoding="utf-8").read())["gate_funcs"]
     vocab = GateAttributeVocab.from_dict(state["vocab"])
-    model = RetestGraphModel(vocab, node_dim=a["node_dim"], gin_layers=a["gin_layers"],
-                             q_hidden=a["q_hidden"], slots=a["slots"], q_layers=a["q_layers"])
+    model = build_model_from_args(vocab, a)
     missing, _ = model.load_state_dict(state["model"], strict=False)
     if any(not k.startswith("text_proj") for k in missing):
         raise RuntimeError(f"checkpoint is missing weights: {missing}")

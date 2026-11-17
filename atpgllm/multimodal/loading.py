@@ -90,6 +90,9 @@ def _load_retest_stack(payload: dict[str, Any], vocab: GateAttributeVocab):
     """Encoder and role Q-Former from a ``train_retest`` checkpoint."""
     from atpgllm.graph.retest_qformer import RoleQueryFormer
 
+    encoder = payload["args"].get("encoder", "gin")
+    if encoder != "gin":
+        raise ValueError(f"graph checkpoint uses encoder {encoder!r}; the multimodal stack supports only 'gin'")
     saved = GateAttributeVocab.from_dict(payload["vocab"])
     if saved.fingerprint == vocab.with_state_cells().fingerprint:
         # Trained with state cells: graphs must be encoded with them too. The

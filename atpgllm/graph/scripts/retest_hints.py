@@ -45,7 +45,7 @@ import torch
 from torch_geometric.data import Batch
 
 from atpgllm.graph.gate_features import GateAttributeVocab
-from atpgllm.graph.scripts.train_retest import ProblemGraphs, RetestGraphModel
+from atpgllm.graph.scripts.train_retest import ProblemGraphs, build_model_from_args
 from atpgllm.training._paths import DEFAULT_SIM_CONFIG
 
 # Inputs and outputs below this probability are left out of ``rich``.
@@ -85,8 +85,7 @@ def load_graph_model(checkpoint: str, device: torch.device):
     state = torch.load(checkpoint, map_location="cpu", weights_only=False)
     a = state["args"]
     vocab = GateAttributeVocab.from_dict(state["vocab"])
-    model = RetestGraphModel(vocab, node_dim=a["node_dim"], gin_layers=a["gin_layers"],
-                             q_hidden=a["q_hidden"], slots=a["slots"], q_layers=a["q_layers"])
+    model = build_model_from_args(vocab, a)
     missing, _ = model.load_state_dict(state["model"], strict=False)
     if any(not k.startswith("text_proj") for k in missing):
         raise RuntimeError(f"checkpoint is missing weights: {missing}")

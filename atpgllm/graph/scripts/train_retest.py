@@ -39,6 +39,7 @@ from atpgllm.graph.losses_stage1 import GraphTextMatchingHead
 from atpgllm.graph.models_stage1 import NetlistGraphEncoder
 from atpgllm.graph.netlist_parser import GraphRejected
 from atpgllm.graph.retest_labels import ProblemTargets, attach_retest_targets, cop_signal_probability
+from atpgllm.graph.sweep_encoder import SweepEncoder
 from atpgllm.graph.retest_qformer import (
     QueryGroundedTextGenerator,
     RoleQueryFormer,
@@ -112,10 +113,17 @@ class ProblemGraphs:
 
 class RetestGraphModel(nn.Module):
     def __init__(self, vocab, *, node_dim: int, gin_layers: int, q_hidden: int, slots: int,
-                 q_layers: int, text_dim: Optional[int] = None, proj_dim: int = 256) -> None:
+                 q_layers: int, text_dim: Optional[int] = None, proj_dim: int = 256,
+                 encoder: str = "gin", sweep_heads: int = 4, sweep_rounds: int = 1) -> None:
         super().__init__()
-        self.encoder = NetlistGraphEncoder(vocab, node_dim=node_dim, gin_hidden_dim=node_dim,
-                                           gin_num_layers=gin_layers)
+        if encoder == "gin":
+            self.encoder = NetlistGraphEncoder(vocab, node_dim=node_dim, gin_hidden_dim=node_dim,
+                                               gin_num_layers=gin_layers)
+        elif encoder in ("sweep", "sweep2"):
+            self.encoder = SweepEncoder(vocab, node_dim=node_dim, heads=sweep_heads, rounds=sweep_rounds,
+                                        dual=encoder == "sweep2")
+        else:
+            raise ValueError(f"unknown encoder {encoder!r}: use gin, sweep or sweep2")
         self.sp_head = nn.Sequential(nn.Linear(node_dim, node_dim), nn.GELU(), nn.Linear(node_dim, 1))
         self.q_former = RoleQueryFormer(d_node=node_dim, hidden_dim=q_hidden, slots_per_role=slots,
                                         num_layers=q_layers)
@@ -126,6 +134,16 @@ class RetestGraphModel(nn.Module):
         enc = self.encoder(batch)
         queries = self.q_former(enc["node_embs"], batch.batch, batch.fault_feats)
         return enc, queries
+
+
+def build_model_from_args(vocab, args, text_dim: Optional[int] = None) -> "RetestGraphModel":
+    """The graph model a checkpoint's ``args`` describe. Checkpoints saved
+    before ``--encoder`` existed have no such key and get the GIN encoder."""
+    a = args if isinstance(args, dict) else vars(args)
+    return RetestGraphModel(vocab, node_dim=a["node_dim"], gin_layers=a["gin_layers"], q_hidden=a["q_hidden"],
+                            slots=a["slots"], q_layers=a["q_layers"], text_dim=text_dim,
+                            encoder=a.get("encoder", "gin"), sweep_heads=a.get("sweep_heads", 4),
+                            sweep_rounds=a.get("sweep_rounds", 1))
 
 
 def dense(batch, name, dtype=None):
@@ -264,6 +282,11 @@ def main() -> None:
     ap.add_argument("--q-hidden", type=int, default=512)
     ap.add_argument("--q-layers", type=int, default=6)
     ap.add_argument("--slots", type=int, default=4)
+    ap.add_argument("--encoder", choices=("gin", "sweep", "sweep2"), default="gin",
+                    help="gin: 6-layer GIN (r3s). sweep: level-order attention sweep (arm A). "
+                         "sweep2: sweep with good and faulty forward states (arm A2).")
+    ap.add_argument("--sweep-heads", type=int, default=4)
+    ap.add_argument("--sweep-rounds", type=int, default=1)
     ap.add_argument("--sp-weight", type=float, default=1.0)
     ap.add_argument("--query-weight", type=float, default=1.0)
     ap.add_argument("--collapse-weight", type=float, default=1.0)
@@ -300,8 +323,7 @@ def main() -> None:
         tokenizer = AutoTokenizer.from_pretrained(args.text_model)
         text_encoder = TextEncoder(args.text_model).to(device)
         text_dim = text_encoder.hidden_size
-    model = RetestGraphModel(vocab, node_dim=args.node_dim, gin_layers=args.gin_layers, q_hidden=args.q_hidden,
-                             slots=args.slots, q_layers=args.q_layers, text_dim=text_dim).to(device)
+    model = build_model_from_args(vocab, args, text_dim=text_dim).to(device)
     params = [{"params": model.parameters(), "lr": args.lr}]
     if text_encoder is not None:
         model.gtm = GraphTextMatchingHead(256).to(device)
