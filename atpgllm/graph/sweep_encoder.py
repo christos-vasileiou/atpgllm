@@ -107,17 +107,36 @@ class AttentionSweep(nn.Module):
         return h, attention
 
 
+def fanout_cone(edge_index: Tensor, num_nodes: int, sources: Tensor) -> Tensor:
+    """Nodes reachable forward from ``sources`` (sources included), ``[N]`` bool."""
+    reach = torch.zeros(num_nodes, dtype=torch.bool, device=edge_index.device)
+    reach[sources] = True
+    src, dst = edge_index[0], edge_index[1]
+    while True:
+        hit = torch.zeros_like(reach)
+        hit[dst[reach[src]]] = True
+        grown = reach | hit
+        if torch.equal(grown, reach):
+            return reach
+        reach = grown
+
+
 class SweepEncoder(nn.Module):
     """Forward then backward attention sweep, ``rounds`` times.
 
-    ``dual=True`` is arm A2 (added in a later task)."""
+    ``dual=True`` is arm A2. A good forward sweep runs with the fault flags off,
+    and a faulty forward sweep with the same weights runs with them on and with
+    a learned stuck-at vector in place of the driver's state on the fault net's
+    wires. Outside the fault net's fanout cone the faulty state is the good
+    state. The backward sweep reads the good state, the faulty state and their
+    difference."""
 
     def __init__(self, vocab: GateAttributeVocab, node_dim: int = 256, heads: int = 4,
                  rounds: int = 1, dual: bool = False, per_attr_dim: int = 16,
                  attr_hidden: int = 128) -> None:
         super().__init__()
-        if dual:
-            raise NotImplementedError("dual=True (arm A2) is not built yet")
+        if dual and rounds != 1:
+            raise ValueError("dual=True (arm A2) supports rounds=1 only")
         self.config = {"node_dim": node_dim, "heads": heads, "rounds": rounds, "dual": dual}
         self.rounds, self.dual = rounds, dual
         self.attr = AttributeDecompositionEncoder.from_vocab(
@@ -130,6 +149,9 @@ class SweepEncoder(nn.Module):
         self.fwd = AttentionSweep(node_dim, heads)
         self.bwd = AttentionSweep(node_dim, heads)
         self.out = nn.Sequential(nn.Linear(2 * node_dim, node_dim), nn.LayerNorm(node_dim))
+        if dual:
+            self.stuck_emb = nn.Embedding(2, node_dim)
+            self.mix = nn.Sequential(nn.Linear(3 * node_dim, node_dim), nn.LayerNorm(node_dim))
         self.out_dim = node_dim
         self.graph_dim = 4 * node_dim
         self.last_attention: Dict[str, Tensor] = {}
@@ -148,19 +170,48 @@ class SweepEncoder(nn.Module):
             e = e + fault_edge.to(e.dtype).unsqueeze(-1) * self.fault_edge_emb
         return e
 
+    def _dual(self, data, level: Tensor, rlevel: Tensor) -> Dict[str, Tensor]:
+        src, dst = data.edge_index[0], data.edge_index[1]
+        fault_feats = getattr(data, "fault_feats", None)
+        if fault_feats is None:
+            fault_feats = data.structural_feats.new_zeros((data.gate_attrs.size(0), 5))
+        fault_edge = getattr(data, "fault_edge", None)
+        if fault_edge is None:
+            fault_edge = data.structural_feats.new_zeros(src.numel())
+        x_good = self.attr(data.gate_attrs, data.structural_feats, torch.zeros_like(fault_feats))
+        x_faulty = self.attr(data.gate_attrs, data.structural_feats, fault_feats)
+        good, _ = self.fwd(x_good, level, src, dst, self.edge_vectors(data, with_fault=False))
+        e = self.edge_vectors(data)
+        on_fault_net = fault_edge > 0.5
+        stuck = self.stuck_emb((fault_feats[src, 4] > 0.5).long())             # [E, d]
+        faulty, a_fwd = self.fwd(x_faulty, level, src, dst, e,
+                                 source_override=stuck, override_mask=on_fault_net)
+        cone = fanout_cone(data.edge_index, x_good.size(0), dst[on_fault_net])
+        faulty = torch.where(cone.unsqueeze(-1), faulty, good)
+        start = self.mix(torch.cat([good, faulty, faulty - good], dim=-1))
+        bwd, a_bwd = self.bwd(start, rlevel, dst, src, e)
+        self.last_attention = {"fwd": a_fwd.detach(), "bwd": a_bwd.detach()}
+        return {"x": self.out(torch.cat([faulty, bwd], dim=-1)), "fwd": faulty, "bwd": bwd,
+                "fwd_good": good, "fwd_faulty": faulty}
+
     def forward(self, data) -> Dict[str, Tensor]:
         level, rlevel = self.levels(data)
         src, dst = data.edge_index[0], data.edge_index[1]
-        x = self.attr(data.gate_attrs, data.structural_feats, getattr(data, "fault_feats", None))
-        e = self.edge_vectors(data)
-        for _ in range(self.rounds):
-            fwd, a_fwd = self.fwd(x, level, src, dst, e)
-            bwd, a_bwd = self.bwd(fwd, rlevel, dst, src, e)
-            x = self.out(torch.cat([fwd, bwd], dim=-1))
-        self.last_attention = {"fwd": a_fwd.detach(), "bwd": a_bwd.detach()}
+        extra: Dict[str, Tensor] = {}
+        if self.dual:
+            extra = self._dual(data, level, rlevel)
+            x, fwd, bwd = extra.pop("x"), extra.pop("fwd"), extra.pop("bwd")
+        else:
+            x = self.attr(data.gate_attrs, data.structural_feats, getattr(data, "fault_feats", None))
+            e = self.edge_vectors(data)
+            for _ in range(self.rounds):
+                fwd, a_fwd = self.fwd(x, level, src, dst, e)
+                bwd, a_bwd = self.bwd(fwd, rlevel, dst, src, e)
+                x = self.out(torch.cat([fwd, bwd], dim=-1))
+            self.last_attention = {"fwd": a_fwd.detach(), "bwd": a_bwd.detach()}
         batch = getattr(data, "batch", None)
         if batch is None:
             batch = torch.zeros(x.size(0), dtype=torch.long, device=x.device)
         graph = torch.cat([global_mean_pool(x, batch), global_max_pool(x, batch),
                            global_add_pool(x, batch), -global_max_pool(-x, batch)], dim=-1)
-        return {"node_embs": x, "graph_embs": graph, "fwd": fwd, "bwd": bwd}
+        return {"node_embs": x, "graph_embs": graph, "fwd": fwd, "bwd": bwd, **extra}

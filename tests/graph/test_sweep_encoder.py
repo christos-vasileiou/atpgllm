@@ -134,3 +134,81 @@ def test_fault_flags_change_output():
 def test_rounds_parameter_runs():
     out = _run(_encoder(rounds=2), _graph(FANIN))
     assert torch.isfinite(out["node_embs"]).all()
+
+
+# ---------------------------------------------------------------------
+# Arm A2: good and faulty forward states
+# ---------------------------------------------------------------------
+
+from atpgllm.graph.sweep_encoder import fanout_cone  # noqa: E402
+
+
+def _fault(data, driver, readers, stuck):
+    """Mark the net driven by ``driver`` and read by ``readers`` as stuck at ``stuck``."""
+    data.fault_feats.zero_()
+    data.fault_edge.zero_()
+    d = _index(data, driver)
+    rs = [_index(data, r) for r in readers]
+    for node in [d] + rs:
+        data.fault_feats[node, 0] = 1.0
+        data.fault_feats[node, 3 + stuck] = 1.0
+    data.fault_feats[d, 1] = 1.0
+    for r in rs:
+        data.fault_feats[r, 2] = 1.0
+    src, dst = data.edge_index
+    for i in range(src.numel()):
+        if int(src[i]) == d and int(dst[i]) in rs:
+            data.fault_edge[i] = 1.0
+    return data
+
+
+def _cone(data):
+    readers = data.edge_index[1][data.fault_edge > 0.5]
+    return fanout_cone(data.edge_index, data.num_nodes, readers)
+
+
+def test_fanout_cone_of_chain():
+    data = _fault(_graph(CHAIN), "U5", ["U6"], 0)
+    cone = _cone(data)
+    names = {data.node_names[i] for i in range(data.num_nodes) if cone[i]}
+    assert names == {f"U{i}" for i in range(6, 12)} | {"UOUT", "y"}
+
+
+def test_dual_outside_cone_equal():
+    data = _fault(_graph(CHAIN), "U5", ["U6"], 0)
+    out = _run(_encoder(dual=True), data)
+    cone = _cone(data)
+    assert torch.equal(out["fwd_faulty"][~cone], out["fwd_good"][~cone])
+    assert not torch.allclose(out["fwd_faulty"][cone], out["fwd_good"][cone], atol=1e-6)
+
+
+def test_dual_stuck_value_changes_cone_only():
+    enc = _encoder(dual=True)
+    sa0 = _fault(_graph(CHAIN), "U5", ["U6"], 0)
+    sa1 = _fault(_graph(CHAIN), "U5", ["U6"], 1)
+    a, b = _run(enc, sa0)["fwd_faulty"], _run(enc, sa1)["fwd_faulty"]
+    cone = _cone(sa0)
+    assert torch.equal(a[~cone], b[~cone])
+    assert not torch.allclose(a[cone], b[cone], atol=1e-6)
+
+
+def test_dual_good_ignores_fault():
+    enc = _encoder(dual=True)
+    here = _fault(_graph(CHAIN), "U5", ["U6"], 0)
+    there = _fault(_graph(CHAIN), "U8", ["U9"], 1)
+    assert torch.equal(_run(enc, here)["fwd_good"], _run(enc, there)["fwd_good"])
+
+
+def test_dual_fault_on_input_and_output_net():
+    enc = _encoder(dual=True)
+    on_input = _fault(_graph(CHAIN), "a", ["U0"], 1)
+    on_output = _fault(_graph(CHAIN), "UOUT", ["y"], 0)
+    for data in (on_input, on_output):
+        assert _cone(data).any()
+        out = _run(enc, data)
+        assert torch.isfinite(out["node_embs"]).all()
+
+
+def test_dual_rejects_rounds():
+    with pytest.raises(ValueError, match="rounds"):
+        SweepEncoder(VOCAB, node_dim=32, heads=4, rounds=2, dual=True)
