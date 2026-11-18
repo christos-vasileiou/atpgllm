@@ -18,7 +18,7 @@ from __future__ import annotations
 import collections
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -64,6 +64,7 @@ def build_validation_set(
     per_design: int,
     scan_limit: int,
     per_difficulty: Optional[int] = None,
+    builder: Optional[Callable[..., Optional[Data]]] = None,
 ) -> Tuple[List[ValidationItem], collections.Counter, int]:
     """Collect up to ``per_bucket`` labelled graphs per size bucket, at most
     ``per_design`` per circuit, reading at most ``scan_limit`` records.
@@ -72,6 +73,9 @@ def build_validation_set(
     ``per_difficulty`` graphs per (size bucket, difficulty) and ``per_design``
     per (circuit, difficulty), so rare hard faults are not crowded out by the
     easy majority.
+
+    ``builder(record, rejections=...)`` replaces :func:`record_to_pyg`, for
+    encoders whose graphs carry extra inputs (the size encoder's view).
     """
     rejections: collections.Counter = collections.Counter()
     per_design_seen: collections.Counter = collections.Counter()
@@ -91,7 +95,10 @@ def build_validation_set(
             key = (key, difficulty)
         if per_design_seen[key] >= per_design:
             continue
-        graph = record_to_pyg(dict(record), gate_funcs, vocab, rejections=rejections)
+        if builder is None:
+            graph = record_to_pyg(dict(record), gate_funcs, vocab, rejections=rejections)
+        else:
+            graph = builder(dict(record), rejections=rejections)
         if graph is None or not has_pretraining_labels(graph):
             continue
         bucket = size_bucket(graph)

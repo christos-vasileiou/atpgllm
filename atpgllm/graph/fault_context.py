@@ -90,10 +90,18 @@ def _instance_mask(
     )
 
 
+def _definite(value: Any) -> bool:
+    return str(value).strip() in ("0", "1")
+
+
 def _discrepancy_mask(
     parsed: ParsedNetlistGraph,
     snapshot: Any,
+    definite_only: bool = False,
 ) -> tuple[torch.Tensor, bool]:
+    """``definite_only``: a net counts only when both machines hold a known 0
+    or 1 and they differ (a D or D-bar). By default a known value against an
+    ``x`` counts too."""
     good, bad = _snapshot_states(snapshot)
     has_label = bool(good) and bool(bad)
     driven: Dict[int, list[str]] = {}
@@ -106,6 +114,7 @@ def _discrepancy_mask(
             has_label
             and any(
                 net in good and net in bad and good[net] != bad[net]
+                and (not definite_only or (_definite(good[net]) and _definite(bad[net])))
                 for net in output_nets
             )
         )
@@ -117,6 +126,7 @@ def attach_atpg_context(
     parsed: ParsedNetlistGraph,
     gate_funcs: Dict[str, Dict[str, str]],
     record: Mapping[str, Any],
+    discrepancy_definite: bool = False,
 ) -> Data:
     """Attach target-fault inputs and auxiliary labels to a parsed graph.
 
@@ -170,7 +180,7 @@ def attach_atpg_context(
     propagation_mask = _instance_mask(parsed, propagation_names)
     backtrack_mask = _instance_mask(parsed, backtrack_names)
     discrepancy_mask, has_discrepancy = _discrepancy_mask(
-        parsed, record.get("snapshot")
+        parsed, record.get("snapshot"), definite_only=discrepancy_definite
     )
 
     data.fault_feats = fault_feats

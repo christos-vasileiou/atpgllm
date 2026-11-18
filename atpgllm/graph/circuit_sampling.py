@@ -30,6 +30,9 @@ GRAPH_COLUMNS: Tuple[str, ...] = (
     "circuit_id",
     # Read by the vector_port_mismatch check, not by the encoder.
     "input_vector",
+    # v5 scan netlists: orders the state bits like the input vector. Files
+    # without the column (v3, v4) skip it.
+    "scan_chain",
 )
 
 
@@ -106,13 +109,15 @@ def load_rows(
         # joins the text of every row into one array, and the netlists of a v5
         # file exceed the 2 GB a ``string`` array can address.
         file = pq.ParquetFile(files[file_index])
+        present = set(file.schema_arrow.names)
+        file_columns = [name for name in columns if name in present]
         pending = sorted(set(rows))
         first = 0
         for group in range(file.num_row_groups):
             last = first + file.metadata.row_group(group).num_rows
             inside = [row for row in pending if first <= row < last]
             if inside:
-                table = file.read_row_group(group, columns=list(columns))
+                table = file.read_row_group(group, columns=file_columns)
                 for row in inside:
                     record = table.slice(row - first, 1).to_pylist()[0]
                     if "netlist" in record:

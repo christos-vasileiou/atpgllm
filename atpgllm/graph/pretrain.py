@@ -131,3 +131,33 @@ class GraphPretrainingModel(nn.Module):
                 self.scored_nodes(name, data),
             )
         return GraphPretrainLosses(**losses)
+
+
+class EncoderPretrainingModel(nn.Module):
+    """Stage A for any re-test encoder (gin, sweep, sweep2, size).
+
+    The same three linear heads, weighted BCE and scored nodes as
+    :class:`GraphPretrainingModel`, on the ``node_embs`` of an encoder built
+    by ``build_model_from_args(...).encoder``, so every encoder is pretrained
+    the same way. Only the encoder is carried into Stage B."""
+
+    LABEL_FIELDS = GraphPretrainingModel.LABEL_FIELDS
+    scored_nodes = staticmethod(GraphPretrainingModel.scored_nodes)
+    _node_loss = staticmethod(GraphPretrainingModel._node_loss)
+    compute_losses = GraphPretrainingModel.compute_losses
+
+    def __init__(self, encoder: nn.Module) -> None:
+        super().__init__()
+        self.graph_encoder = encoder
+        self.heads = nn.ModuleDict({
+            name: nn.Linear(encoder.out_dim, 1) for name in self.LABEL_FIELDS
+        })
+
+    def forward(self, data) -> GraphPretrainOutputs:
+        encoded = self.graph_encoder(data)
+        node_embs = encoded["node_embs"]
+        return GraphPretrainOutputs(
+            node_embs=node_embs,
+            graph_embs=encoded["graph_embs"],
+            logits={name: head(node_embs).squeeze(-1) for name, head in self.heads.items()},
+        )

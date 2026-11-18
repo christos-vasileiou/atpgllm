@@ -314,6 +314,7 @@ def record_to_pyg(
     vocab: GateAttributeVocab,
     min_nodes: int = 1,
     rejections: Optional[collections.Counter] = None,
+    discrepancy_definite: bool = False,
 ) -> Optional[Data]:
     """Parse a dataset record's ``netlist`` and ``fault`` to a PyG ``Data``.
 
@@ -330,7 +331,7 @@ def record_to_pyg(
             netlist, gate_funcs, vocab, str(record.get("scan_chain") or "")
         )
         data = base.clone()
-        attach_atpg_context(data, parsed, gate_funcs, record)
+        attach_atpg_context(data, parsed, gate_funcs, record, discrepancy_definite=discrepancy_definite)
     except GraphRejected as exc:
         if rejections is not None:
             rejections[exc.reason] += 1
