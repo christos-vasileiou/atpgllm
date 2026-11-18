@@ -87,7 +87,8 @@ def main() -> None:
     for line in open(f"{args.labels}/circuits_{args.split}.jsonl"):
         c = json.loads(line)
         circuits[c["netlist_key"]] = c
-    builder = ProblemGraphs(circuits, json.load(open(DEFAULT_SIM_CONFIG))["gate_funcs"], vocab)
+    builder = ProblemGraphs(circuits, json.load(open(DEFAULT_SIM_CONFIG))["gate_funcs"], vocab,
+                            view=getattr(model, "view_options", None))
     graphs, keys = [], []
     for i, line in enumerate(open(f"{args.labels}/problems_{args.split}.jsonl")):
         if i % args.every:

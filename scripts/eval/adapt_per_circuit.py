@@ -118,7 +118,7 @@ def run(args) -> None:
             problem = json.loads(line)
             by_circuit[problem["netlist_key"]].append(problem)
     keys = sorted(k for k, rows in by_circuit.items() if len(rows) >= args.min_problems)
-    builder = ProblemGraphs(circuits, gate_funcs, vocab)
+    builder = ProblemGraphs(circuits, gate_funcs, vocab, view=getattr(model, "view_options", None))
     args.out.mkdir(parents=True, exist_ok=True)
     out_path = args.out / f"circuits.s{args.shard:03d}.jsonl"
     done = r6._done(out_path, lambda r: r["netlist_key"])

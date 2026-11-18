@@ -158,7 +158,7 @@ def main() -> None:
     model, vocab = load_graph_model(args.checkpoint, device)
     gate_funcs = json.loads(open(DEFAULT_SIM_CONFIG, encoding="utf-8").read())["gate_funcs"]
     circuits, problems = stream_split(args.labels, args.split, args.shard, args.shards, args.limit)
-    builder = ProblemGraphs(circuits, gate_funcs, vocab)
+    builder = ProblemGraphs(circuits, gate_funcs, vocab, view=getattr(model, "view_options", None))
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / f"{args.split}_{args.shard:03d}.jsonl"
     done = set()

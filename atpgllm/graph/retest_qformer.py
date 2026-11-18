@@ -99,9 +99,17 @@ class RoleQueryFormer(nn.Module):
         node_embs: Tensor,
         batch: Tensor,
         fault_feats: Optional[Tensor] = None,
+        key_mask: Optional[Tensor] = None,
     ) -> Tensor:
+        """``key_mask [N]`` (bounded-view encoder): the queries read only these
+        nodes, and :meth:`pointer_logits` scores every other node at -1e4."""
         node_h = self.graph_in_norm(self.graph_in_proj(node_embs))
         dense, mask = to_dense_batch(node_h, batch)
+        view = None
+        kv_mask = mask
+        if key_mask is not None:
+            view, _ = to_dense_batch(key_mask.bool(), batch, fill_value=False)
+            kv_mask = mask & view
         B = dense.size(0)
         q = (
             self.role_emb.repeat_interleave(self.slots_per_role, dim=0) + self.slot_emb
@@ -118,9 +126,9 @@ class RoleQueryFormer(nn.Module):
             q = q + per_role.repeat_interleave(self.slots_per_role, dim=1)
         q = q.contiguous()
         for block in self.blocks:
-            q = block(q, graph_kv=dense, graph_kv_mask=mask)
+            q = block(q, graph_kv=dense, graph_kv_mask=kv_mask)
         q = self.out_norm(q)
-        self.last = {"queries": q, "nodes": dense, "node_mask": mask}
+        self.last = {"queries": q, "nodes": dense, "node_mask": mask, "view_mask": view}
         return q
 
     def pointer_scores(self, role: str, queries: Tensor, nodes: Tensor) -> Tensor:
@@ -130,8 +138,13 @@ class RoleQueryFormer(nn.Module):
         return torch.einsum("bsh,bnh->bsn", qs, ks) / math.sqrt(self.hidden_dim)
 
     def pointer_logits(self, role: str, queries: Tensor, nodes: Tensor) -> Tensor:
-        """One logit per node ``[B, N]``: the best slot's score."""
-        return self.pointer_scores(role, queries, nodes).max(dim=1).values
+        """One logit per node ``[B, N]``: the best slot's score. With a view
+        mask from the last forward, nodes outside the view get -1e4."""
+        logits = self.pointer_scores(role, queries, nodes).max(dim=1).values
+        view = self.last.get("view_mask")
+        if view is not None and view.shape == logits.shape:
+            logits = logits.masked_fill(~view, -1e4)
+        return logits
 
     def value_logits(self, queries: Tensor, nodes: Tensor) -> Tensor:
         """Logit of value 1 for each node ``[B, N]``, read through the care slots."""

@@ -39,6 +39,8 @@ from atpgllm.graph.losses_stage1 import GraphTextMatchingHead
 from atpgllm.graph.models_stage1 import NetlistGraphEncoder
 from atpgllm.graph.netlist_parser import GraphRejected
 from atpgllm.graph.retest_labels import ProblemTargets, attach_retest_targets, cop_signal_probability
+from atpgllm.graph.size.problem_view import attach_view, circuit_view
+from atpgllm.graph.size_encoder import BoundedViewEncoder
 from atpgllm.graph.sweep_encoder import SweepEncoder
 from atpgllm.graph.retest_qformer import (
     QueryGroundedTextGenerator,
@@ -72,14 +74,29 @@ def load_split(labels_dir, split: str, limit: int, seed: int):
     return problems, circuits
 
 
-class ProblemGraphs:
-    """Builds one graph per problem with fault inputs and soft targets."""
+def view_options(args) -> Optional[dict]:
+    """``ProblemGraphs(view=...)`` for a checkpoint's args: the bounded view
+    for the ``size`` encoder, None for every other encoder."""
+    a = args if isinstance(args, dict) else vars(args)
+    if a.get("encoder", "gin") != "size":
+        return None
+    return {"cap": a.get("view_cap", 256), "side_cap": a.get("view_side_cap", 64),
+            "justify": a.get("view_rule", "justify") == "justify"}
 
-    def __init__(self, circuits: Dict[str, dict], gate_funcs, vocab) -> None:
+
+class ProblemGraphs:
+    """Builds one graph per problem with fault inputs and soft targets.
+
+    ``view`` (from :func:`view_options`) also attaches the bounded view tokens
+    the ``size`` encoder reads."""
+
+    def __init__(self, circuits: Dict[str, dict], gate_funcs, vocab, view: Optional[dict] = None) -> None:
         self.circuits = circuits
         self.gate_funcs = gate_funcs
         self.vocab = vocab
+        self.view = view
         self._sp: Dict[str, Dict[str, float]] = {}
+        self._views: Dict[str, Any] = {}
         self.rejected = 0
 
     def signal_probability(self, key: str) -> Optional[Dict[str, float]]:
@@ -108,13 +125,24 @@ class ProblemGraphs:
                            path_freq=p["path_freq"], obs_freq=p["obs_freq"])
         attach_retest_targets(data, parsed, t, self.signal_probability(p["netlist_key"]))
         data.fact_text = p["fact_text"]
+        if self.view is not None:
+            try:
+                key = p["netlist_key"]
+                cv = self._views.get(key)
+                if cv is None:
+                    cv = self._views[key] = circuit_view(circuit["netlist"], parsed, base)
+                attach_view(data, cv, p["fault"], **self.view)
+            except GraphRejected:
+                self.rejected += 1
+                return None
         return data
 
 
 class RetestGraphModel(nn.Module):
     def __init__(self, vocab, *, node_dim: int, gin_layers: int, q_hidden: int, slots: int,
                  q_layers: int, text_dim: Optional[int] = None, proj_dim: int = 256,
-                 encoder: str = "gin", sweep_heads: int = 4, sweep_rounds: int = 1) -> None:
+                 encoder: str = "gin", sweep_heads: int = 4, sweep_rounds: int = 1,
+                 head_layers: int = 2) -> None:
         super().__init__()
         if encoder == "gin":
             self.encoder = NetlistGraphEncoder(vocab, node_dim=node_dim, gin_hidden_dim=node_dim,
@@ -122,8 +150,11 @@ class RetestGraphModel(nn.Module):
         elif encoder in ("sweep", "sweep2"):
             self.encoder = SweepEncoder(vocab, node_dim=node_dim, heads=sweep_heads, rounds=sweep_rounds,
                                         dual=encoder == "sweep2")
+        elif encoder == "size":
+            self.encoder = BoundedViewEncoder(vocab, node_dim=node_dim, heads=sweep_heads,
+                                              head_layers=head_layers)
         else:
-            raise ValueError(f"unknown encoder {encoder!r}: use gin, sweep or sweep2")
+            raise ValueError(f"unknown encoder {encoder!r}: use gin, sweep, sweep2 or size")
         self.sp_head = nn.Sequential(nn.Linear(node_dim, node_dim), nn.GELU(), nn.Linear(node_dim, 1))
         self.q_former = RoleQueryFormer(d_node=node_dim, hidden_dim=q_hidden, slots_per_role=slots,
                                         num_layers=q_layers)
@@ -132,7 +163,7 @@ class RetestGraphModel(nn.Module):
 
     def forward(self, batch):
         enc = self.encoder(batch)
-        queries = self.q_former(enc["node_embs"], batch.batch, batch.fault_feats)
+        queries = self.q_former(enc["node_embs"], batch.batch, batch.fault_feats, key_mask=enc.get("view_mask"))
         return enc, queries
 
 
@@ -140,10 +171,13 @@ def build_model_from_args(vocab, args, text_dim: Optional[int] = None) -> "Retes
     """The graph model a checkpoint's ``args`` describe. Checkpoints saved
     before ``--encoder`` existed have no such key and get the GIN encoder."""
     a = args if isinstance(args, dict) else vars(args)
-    return RetestGraphModel(vocab, node_dim=a["node_dim"], gin_layers=a["gin_layers"], q_hidden=a["q_hidden"],
-                            slots=a["slots"], q_layers=a["q_layers"], text_dim=text_dim,
-                            encoder=a.get("encoder", "gin"), sweep_heads=a.get("sweep_heads", 4),
-                            sweep_rounds=a.get("sweep_rounds", 1))
+    model = RetestGraphModel(vocab, node_dim=a["node_dim"], gin_layers=a["gin_layers"], q_hidden=a["q_hidden"],
+                             slots=a["slots"], q_layers=a["q_layers"], text_dim=text_dim,
+                             encoder=a.get("encoder", "gin"), sweep_heads=a.get("sweep_heads", 4),
+                             sweep_rounds=a.get("sweep_rounds", 1), head_layers=a.get("head_layers", 2))
+    # Loaders build their graphs with ProblemGraphs(view=model.view_options).
+    model.view_options = view_options(a)
+    return model
 
 
 def dense(batch, name, dtype=None):
@@ -159,6 +193,10 @@ def compute_losses(model, batch, enc, queries, args, text=None) -> Dict[str, tor
     if args.query_weight > 0:
         f = model.q_former
         nodes, node_mask = f.last["nodes"], f.last["node_mask"]
+        if f.last.get("view_mask") is not None:
+            # Bounded view: nodes outside it cannot be pointed at (logit -1e4),
+            # so they are left out of the losses. Evaluation still counts them.
+            node_mask = node_mask & f.last["view_mask"]
         pi = dense(batch, "pi_node_mask") & node_mask
         out["care"] = soft_pointer_bce(f.pointer_logits("care", queries, nodes), dense(batch, "care_target"), pi)
         out["value"] = weighted_value_bce(f.value_logits(queries, nodes), dense(batch, "one_target"),
@@ -282,9 +320,17 @@ def main() -> None:
     ap.add_argument("--q-hidden", type=int, default=512)
     ap.add_argument("--q-layers", type=int, default=6)
     ap.add_argument("--slots", type=int, default=4)
-    ap.add_argument("--encoder", choices=("gin", "sweep", "sweep2"), default="gin",
+    ap.add_argument("--encoder", choices=("gin", "sweep", "sweep2", "size"), default="gin",
                     help="gin: 6-layer GIN (r3s). sweep: level-order attention sweep (arm A). "
-                         "sweep2: sweep with good and faulty forward states (arm A2).")
+                         "sweep2: sweep with good and faulty forward states (arm A2). "
+                         "size: bounded view, fault-free sweep on size-free features plus a fault head "
+                         "over the view tokens (arm S).")
+    ap.add_argument("--view-cap", type=int, default=256, help="size encoder: nets in the view.")
+    ap.add_argument("--view-side-cap", type=int, default=64, help="size encoder: side tokens.")
+    ap.add_argument("--view-rule", choices=("justify", "cone"), default="justify",
+                    help="size encoder: justify adds the side inputs' fanin cones within the cap, "
+                         "cone is the size round's plain view.")
+    ap.add_argument("--head-layers", type=int, default=2, help="size encoder: fault head layers.")
     ap.add_argument("--sweep-heads", type=int, default=4)
     ap.add_argument("--sweep-rounds", type=int, default=1)
     ap.add_argument("--sp-weight", type=float, default=1.0)
@@ -311,9 +357,9 @@ def main() -> None:
 
     train_p, train_c = load_split(args.labels, args.train_split, args.max_train, args.seed)
     eval_p, eval_c = load_split(args.labels, args.eval_split, args.max_eval, args.seed)
-    eval_builder = ProblemGraphs(eval_c, gate_funcs, vocab)
+    eval_builder = ProblemGraphs(eval_c, gate_funcs, vocab, view=view_options(args))
     eval_graphs = [g for g in (eval_builder.build(p) for p in eval_p) if g is not None]
-    train_builder = ProblemGraphs(train_c, gate_funcs, vocab)
+    train_builder = ProblemGraphs(train_c, gate_funcs, vocab, view=view_options(args))
 
     text_dim = None
     tokenizer = text_encoder = None

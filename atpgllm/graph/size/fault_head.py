@@ -43,6 +43,21 @@ class FaultHead(nn.Module):
         h = self.encoder(torch.cat([x, gist], dim=0).unsqueeze(0)).squeeze(0)
         return self.out(h[: x.size(0)])
 
+    def forward_batch(self, node_vecs: Tensor, roles: Tensor, hops: Tensor, valid: Tensor,
+                      stuck_at: Tensor, spectrum: Tensor) -> Tensor:
+        """The same head for a padded batch of faults: ``node_vecs [B, T, d]``,
+        ``roles`` and ``hops [B, T]``, ``valid [B, T]`` (True for real tokens),
+        ``stuck_at [B]``, ``spectrum [B, S]``. Returns ``z [B, T, d]``; padded
+        rows are not meaningful."""
+        B, T, _ = node_vecs.shape
+        x = node_vecs + self.role(roles) + self.dist(torch.log2(1 + hops.float()).unsqueeze(-1))
+        is_fault = (roles == ROLES.index("fault")) & valid
+        x = x + is_fault.float().unsqueeze(-1) * self.stuck(stuck_at.long().clamp(0, 1)).unsqueeze(1)
+        gist = self.gist(spectrum).view(B, GIST_TOKENS, self.dim) + self.role.weight[ROLES.index("gist")]
+        pad = torch.cat([~valid, valid.new_zeros(B, GIST_TOKENS)], dim=1)   # True = ignore
+        h = self.encoder(torch.cat([x, gist], dim=1), src_key_padding_mask=pad)
+        return self.out(h[:, :T])
+
 
 def view_tokens(view, g) -> Dict[str, List]:
     """Nets of a view in token order, with roles and hop distance to the fault."""

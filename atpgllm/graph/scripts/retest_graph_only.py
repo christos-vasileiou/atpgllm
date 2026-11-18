@@ -86,7 +86,7 @@ def main() -> None:
     model.to(device).eval()
 
     problems, circuits = load_split(args.labels, args.split, args.max_problems, args.seed)
-    builder = ProblemGraphs(circuits, gate_funcs, vocab)
+    builder = ProblemGraphs(circuits, gate_funcs, vocab, view=getattr(model, "view_options", None))
     sims = {}
     rng = random.Random(args.seed)
     tally = defaultdict(lambda: defaultdict(lambda: [0, 0]))

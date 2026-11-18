@@ -45,14 +45,23 @@ class View:
 
 
 def build_view(g: NetGraph, fault_net: str, *, cap: int = 256, k: int = 4, side_cap: int = 128,
-               fanin_share: float = 0.25, discount: float = 0.25, mode: str = "cone") -> View:
+               fanin_share: float = 0.25, discount: float = 0.25, mode: str = "cone",
+               justify: bool = False) -> View:
     """``mode="cone"`` (default): the fanout cone breadth first, nearest levels
     first, until the cap. ``mode="paths"``: ``k`` greedy observability paths.
 
     Defaults come from Check 1 (11-06, 81 random-detectable faults on 1k to
     10k gate FreeSet netlists): the effect chain was inside the view for 60%
     to 64% of faults with greedy paths, 86% with the cone at cap 256, fanin
-    share 0.25 and side cap 128, and 96% at cap 512 with no side cap."""
+    share 0.25 and side cap 128, and 96% at cap 512 with no side cap.
+
+    ``justify=True`` fills what is left of the cap with the fanin cones of
+    the side inputs, nearest to the fault first, so the inputs that set a
+    side input can be named. The side tokens are then the inputs of view
+    gates that are still outside the view. On 1,500 v5 validation problems
+    (11-18) the plain view held 70% of the care mass, this one 94.5%, and
+    almost all of the rest is on inputs that cannot reach the fault or its
+    fanout cone."""
     if fault_net not in g.level:
         raise KeyError(f"net {fault_net!r} is not in the netlist")
     nets: List[str] = [fault_net]
@@ -122,6 +131,10 @@ def build_view(g: NetGraph, fault_net: str, *, cap: int = 256, k: int = 4, side_
                 in_view.add(n)
             kept.append(n)
         view.paths.append(kept)
+    if justify:
+        _justify(g, view, in_view, cap)
+        view.side = view.side[:side_cap]
+        return view
     # Side inputs along the kept paths, nearest to the fault first.
     side: List[str] = []
     seen: Set[str] = set(in_view)
@@ -140,6 +153,34 @@ def build_view(g: NetGraph, fault_net: str, *, cap: int = 256, k: int = 4, side_
             seen.add(b)
     view.side = side[:side_cap]
     return view
+
+
+def _justify(g: NetGraph, view: View, in_view: Set[str], cap: int) -> None:
+    """Add the fanin cones of the side inputs of the kept paths, nearest to the
+    fault first, until the cap. Then set ``view.side`` to the inputs of view
+    gates still outside the view, nearest to the fault's level first."""
+    frontier = []
+    for path in view.paths:
+        for depth, n in enumerate(path[1:], start=1):
+            for i in g.gates.get(n, ((), ()))[1]:
+                if i not in in_view and not i.isdigit():
+                    frontier.append((depth, i))
+    frontier.sort(key=lambda t: t[0])
+    queue = deque(n for _, n in frontier)
+    while queue and len(view.nets) < cap:
+        n = queue.popleft()
+        if n in in_view or n.isdigit():
+            continue
+        view.nets.append(n)
+        in_view.add(n)
+        queue.extend(i for i in g.gates.get(n, ((), ()))[1] if i not in in_view)
+    level = g.level.get(view.fault_net, 0)
+    rest: Dict[str, int] = {}
+    for n in view.nets:
+        for i in g.gates.get(n, ((), ()))[1]:
+            if i not in in_view and not i.isdigit():
+                rest.setdefault(i, abs(g.level.get(i, 0) - level))
+    view.side = [n for n, _ in sorted(rest.items(), key=lambda t: t[1])]
 
 
 def effect_chain_covered(g: NetGraph, view: View, differing: Sequence[str],
