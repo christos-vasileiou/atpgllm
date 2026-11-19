@@ -84,6 +84,13 @@ def view_options(args) -> Optional[dict]:
             "justify": a.get("view_rule", "justify") == "justify"}
 
 
+def override_view_cap(model, cap: Optional[int]) -> None:
+    """Evaluate a size-encoder checkpoint with a different view cap (the
+    graphs are built with ``model.view_options``). No effect for other encoders."""
+    if cap is not None and getattr(model, "view_options", None) is not None:
+        model.view_options = {**model.view_options, "cap": int(cap)}
+
+
 class ProblemGraphs:
     """Builds one graph per problem with fault inputs and soft targets.
 
@@ -142,7 +149,7 @@ class RetestGraphModel(nn.Module):
     def __init__(self, vocab, *, node_dim: int, gin_layers: int, q_hidden: int, slots: int,
                  q_layers: int, text_dim: Optional[int] = None, proj_dim: int = 256,
                  encoder: str = "gin", sweep_heads: int = 4, sweep_rounds: int = 1,
-                 head_layers: int = 2) -> None:
+                 head_layers: int = 2, size_wiring: bool = False) -> None:
         super().__init__()
         if encoder == "gin":
             self.encoder = NetlistGraphEncoder(vocab, node_dim=node_dim, gin_hidden_dim=node_dim,
@@ -152,7 +159,7 @@ class RetestGraphModel(nn.Module):
                                         dual=encoder == "sweep2")
         elif encoder == "size":
             self.encoder = BoundedViewEncoder(vocab, node_dim=node_dim, heads=sweep_heads,
-                                              head_layers=head_layers)
+                                              head_layers=head_layers, wiring=size_wiring)
         else:
             raise ValueError(f"unknown encoder {encoder!r}: use gin, sweep, sweep2 or size")
         self.sp_head = nn.Sequential(nn.Linear(node_dim, node_dim), nn.GELU(), nn.Linear(node_dim, 1))
@@ -174,7 +181,8 @@ def build_model_from_args(vocab, args, text_dim: Optional[int] = None) -> "Retes
     model = RetestGraphModel(vocab, node_dim=a["node_dim"], gin_layers=a["gin_layers"], q_hidden=a["q_hidden"],
                              slots=a["slots"], q_layers=a["q_layers"], text_dim=text_dim,
                              encoder=a.get("encoder", "gin"), sweep_heads=a.get("sweep_heads", 4),
-                             sweep_rounds=a.get("sweep_rounds", 1), head_layers=a.get("head_layers", 2))
+                             sweep_rounds=a.get("sweep_rounds", 1), head_layers=a.get("head_layers", 2),
+                             size_wiring=a.get("size_wiring", False))
     # Loaders build their graphs with ProblemGraphs(view=model.view_options).
     model.view_options = view_options(a)
     return model
@@ -331,6 +339,8 @@ def main() -> None:
                     help="size encoder: justify adds the side inputs' fanin cones within the cap, "
                          "cone is the size round's plain view.")
     ap.add_argument("--head-layers", type=int, default=2, help="size encoder: fault head layers.")
+    ap.add_argument("--size-wiring", action="store_true",
+                    help="size encoder: a fault sweep over the view's own edges before the fault head (arm S-W).")
     ap.add_argument("--sweep-heads", type=int, default=4)
     ap.add_argument("--sweep-rounds", type=int, default=1)
     ap.add_argument("--sp-weight", type=float, default=1.0)

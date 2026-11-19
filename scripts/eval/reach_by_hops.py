@@ -66,7 +66,7 @@ def _rates(tab) -> Dict[str, float]:
 
 def main() -> None:
     from atpgllm.graph.scripts.retest_hints import load_graph_model
-    from atpgllm.graph.scripts.train_retest import ProblemGraphs
+    from atpgllm.graph.scripts.train_retest import ProblemGraphs, override_view_cap
     from atpgllm.training._paths import DEFAULT_SIM_CONFIG
 
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -78,11 +78,14 @@ def main() -> None:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--per-problem")
+    ap.add_argument("--view-cap", type=int, default=None,
+                    help="size encoder: build the views with this cap instead of the checkpoint's.")
     args = ap.parse_args()
 
     torch.manual_seed(0)
     torch.set_num_threads(args.threads)
     model, vocab = load_graph_model(args.checkpoint, torch.device("cpu"))
+    override_view_cap(model, args.view_cap)
     circuits = {}
     for line in open(f"{args.labels}/circuits_{args.split}.jsonl"):
         c = json.loads(line)

@@ -45,7 +45,7 @@ import torch
 from torch_geometric.data import Batch
 
 from atpgllm.graph.gate_features import GateAttributeVocab
-from atpgllm.graph.scripts.train_retest import ProblemGraphs, build_model_from_args
+from atpgllm.graph.scripts.train_retest import ProblemGraphs, build_model_from_args, override_view_cap
 from atpgllm.training._paths import DEFAULT_SIM_CONFIG
 
 # Inputs and outputs below this probability are left out of ``rich``.
@@ -151,11 +151,14 @@ def main() -> None:
     ap.add_argument("--shards", type=int, default=1, help="Number of shards; this process writes shard --shard.")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--view-cap", type=int, default=None,
+                    help="size encoder: build the views with this cap instead of the checkpoint's.")
     args = ap.parse_args()
     if args.device == "cpu":
         torch.set_num_threads(1)   # one process per shard, small graphs
     device = torch.device(args.device)
     model, vocab = load_graph_model(args.checkpoint, device)
+    override_view_cap(model, args.view_cap)
     gate_funcs = json.loads(open(DEFAULT_SIM_CONFIG, encoding="utf-8").read())["gate_funcs"]
     circuits, problems = stream_split(args.labels, args.split, args.shard, args.shards, args.limit)
     builder = ProblemGraphs(circuits, gate_funcs, vocab, view=getattr(model, "view_options", None))
