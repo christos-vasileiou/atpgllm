@@ -7,6 +7,12 @@ runs must use the same ``rows.jsonl``. For each attempt budget k the script
 gives detection within k attempts for both runs and the arm minus base
 difference, with a 95% bootstrap interval that resamples circuits.
 
+It also gives the average coverage per netlist (``coverage_within_k``): for
+each netlist, the share of its (netlist, fault) problems detected within k,
+each problem counted once, then the mean over netlists. Every netlist weighs
+the same however many faults it has. On the v5 set every netlist has three
+faults, so the two numbers agree there.
+
     PYTHONPATH=$PWD python scripts/eval/compare_decoders.py --base runs/sweep_eval/G \\
         --arm runs/sweep_eval/A --rows runs/sweep_eval/G/rows.jsonl \\
         --per-problem runs/sweep_eval/reach_A_v5_problems.jsonl --attempts 1 3 8 16 --out cmp.json
@@ -68,6 +74,44 @@ def paired(base: Dict[int, dict], arm: Dict[int, dict], keep: Set[int], k: int,
             "diff": (a_hits - b_hits) / n, "ci": [round(lo, 6), round(hi, 6)]}
 
 
+def per_netlist_coverage(rows: Dict[int, dict], ids: Iterable[int], k: int) -> Dict[str, float]:
+    """Share of each netlist's problems detected within ``k`` attempts. A problem
+    is a (netlist, fault) pair and counts once, by its lowest row index, so every
+    fault of a netlist weighs the same."""
+    first: Dict[tuple, int] = {}
+    for i in sorted(ids):
+        first.setdefault((str(rows[i]["circuit_id"]), str(rows[i].get("fault", i)).strip()), i)
+    hits: Dict[str, List[float]] = collections.defaultdict(list)
+    for (circuit, _), i in first.items():
+        hits[circuit].append(float(detected_within(rows[i], k)))
+    return {c: sum(v) / len(v) for c, v in hits.items()}
+
+
+def netlist_coverage(rows: Dict[int, dict], ids: Iterable[int], k: int) -> float:
+    """Average coverage per netlist: the mean over netlists of
+    :func:`per_netlist_coverage`, so every netlist weighs the same."""
+    cov = per_netlist_coverage(rows, ids, k)
+    return sum(cov.values()) / len(cov) if cov else 0.0
+
+
+def paired_coverage(base: Dict[int, dict], arm: Dict[int, dict], keep: Set[int], k: int,
+                    resamples: int = 1000, seed: int = 0) -> dict:
+    """Average coverage per netlist for both runs on the rows in ``keep`` and
+    their difference, with a 95% interval from resampling netlists."""
+    ids = sorted(i for i in keep if i in base and i in arm)
+    if not ids:
+        return {"n": 0}
+    b, a = per_netlist_coverage(base, ids, k), per_netlist_coverage(arm, ids, k)
+    circuits = sorted(b)
+    diffs = [a[c] - b[c] for c in circuits]
+    rng = random.Random(seed)
+    draws = sorted(sum(diffs[rng.randrange(len(diffs))] for _ in diffs) / len(diffs) for _ in range(resamples))
+    lo, hi = draws[int(0.025 * (resamples - 1))], draws[int(0.975 * (resamples - 1))]
+    mean = lambda v: sum(v) / len(v)
+    return {"n": len(ids), "circuits": len(circuits), "base": mean([b[c] for c in circuits]),
+            "arm": mean([a[c] for c in circuits]), "diff": mean(diffs), "ci": [round(lo, 6), round(hi, 6)]}
+
+
 def compare(base: Dict[int, dict], arm: Dict[int, dict], attempts: Iterable[int],
             hops: Optional[Dict[int, int]] = None, resamples: int = 1000) -> Dict[str, dict]:
     shared = set(base) & set(arm)
@@ -81,6 +125,7 @@ def compare(base: Dict[int, dict], arm: Dict[int, dict], attempts: Iterable[int]
     for name, test in groups.items():
         keep = {i for i in shared if test(i)}
         report[name] = {f"within_{k}": paired(base, arm, keep, k, resamples) for k in attempts}
+        report[name].update({f"coverage_within_{k}": paired_coverage(base, arm, keep, k, resamples) for k in attempts})
     return report
 
 
@@ -114,10 +159,15 @@ def main() -> None:
     report = compare(load_decoder(args.base), load_decoder(args.arm), args.attempts, hops, args.resamples)
     json.dump({"base": args.base, "arm": args.arm, "report": report}, open(args.out, "w"), indent=1)
     for group, line in report.items():
-        cells = [f"k={k.split('_')[1]} {v['base']:.3f}->{v['arm']:.3f} ({v['diff']:+.3f}, {v['ci'][0]:+.3f} to {v['ci'][1]:+.3f})"
-                 for k, v in line.items() if v.get("n")]
-        if cells:
-            print(f"{group:10s} n={next(iter(line.values()))['n']:4d}  " + "  ".join(cells))
+        for prefix, label in (("within_", "rows"), ("coverage_within_", "netlists")):
+            part = {k[len(prefix):]: v for k, v in line.items() if k.startswith(prefix) and v.get("n")}
+            if not part:
+                continue
+            cells = [f"k={k} {v['base']:.3f}->{v['arm']:.3f} ({v['diff']:+.3f}, {v['ci'][0]:+.3f} to {v['ci'][1]:+.3f})"
+                     for k, v in part.items()]
+            v0 = next(iter(part.values()))
+            size = f"n={v0['n']:4d}" if label == "rows" else f"c={v0['circuits']:4d}"
+            print(f"{group:10s} {label:8s} {size}  " + "  ".join(cells))
 
 
 if __name__ == "__main__":
