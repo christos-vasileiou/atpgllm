@@ -108,3 +108,15 @@ def test_itc99_report_netlist_coverage():
             {"circuit": "b02", "fault": "sa1 a", "w1": False, "rejected": False},
             {"circuit": "b03", "fault": "sa0 a", "w1": True, "rejected": True}]
     assert report.coverage(rows, "w1") == 50.0
+
+
+def test_netlist_coverage_splits_netlists_of_one_circuit_group(cmp):
+    # One circuit group g1 holds two netlists: n1 (one fault, detected) and n2 (two faults, missed).
+    # Per netlist (1 + 0) / 2, not the group's 1/3.
+    rows = _problems([("g1", "sa0 a", [True]), ("g1", "sa0 a", [False]), ("g1", "sa1 a", [False])])
+    netlist_of = {0: "n1", 1: "n2", 2: "n2"}
+    assert cmp.netlist_coverage(rows, set(rows), k=1, netlist_of=netlist_of) == 0.5
+    out = cmp.paired_coverage(rows, rows, set(rows), k=1, resamples=50, netlist_of=netlist_of)
+    assert out["netlists"] == 2 and out["circuits"] == 1 and out["base"] == 0.5
+    report = cmp.compare(rows, rows, attempts=[1], resamples=50, netlist_of=netlist_of)
+    assert report["all"]["coverage_within_1"]["base"] == 0.5
