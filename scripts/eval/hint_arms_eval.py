@@ -39,7 +39,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "eval"))
@@ -85,29 +85,50 @@ def read_method(out: Path, stem: str) -> Dict[int, dict]:
     return rows
 
 
+def select_rows(rows: Iterable[dict], per_circuit: int, rng: random.Random,
+                all_problems: bool = False) -> List[dict]:
+    """The evaluation rows. By default ``per_circuit`` faults of every circuit
+    group, drawn by fault name, and one pattern row of each. ``all_problems``
+    keeps every (netlist, fault) problem instead, with its first pattern row,
+    so netlists of one group that share a fault name stay apart."""
+    if all_problems:
+        from atpgllm.multimodal.data import netlist_key
+
+        first: Dict[tuple, dict] = collections.OrderedDict()
+        for row in rows:
+            first.setdefault((netlist_key(row), str(row["fault"]).strip()), row)
+        return list(first.values())
+    by_circuit: Dict[str, Dict[str, List[dict]]] = collections.OrderedDict()
+    for row in rows:
+        faults = by_circuit.setdefault(str(row["circuit_id"]), collections.OrderedDict())
+        faults.setdefault(str(row["fault"]).strip(), []).append(row)
+    picked = []
+    for faults in by_circuit.values():
+        names = sorted(faults)
+        for fault in rng.sample(names, min(per_circuit, len(names))):
+            picked.append(rng.choice(faults[fault]))
+    return picked
+
+
 def run_rows(args) -> None:
     import pyarrow.parquet as pq
 
     from atpgllm.graph.circuit_sampling import split_files
 
-    rng = random.Random(args.seed)
-    by_circuit: Dict[str, Dict[str, List[dict]]] = collections.OrderedDict()
-    for path in split_files(str(args.dataset), "validation", None):
-        file = pq.ParquetFile(path)
-        for group in range(file.num_row_groups):
-            for row in file.read_row_group(group).to_pylist():
-                faults = by_circuit.setdefault(str(row["circuit_id"]), collections.OrderedDict())
-                faults.setdefault(str(row["fault"]).strip(), []).append(row)
+    def stream():
+        for path in split_files(str(args.dataset), args.split, None):
+            file = pq.ParquetFile(path)
+            for group in range(file.num_row_groups):
+                yield from file.read_row_group(group).to_pylist()
+
+    picked = select_rows(stream(), args.per_circuit, random.Random(args.seed), args.all_problems)
     args.out.mkdir(parents=True, exist_ok=True)
-    count = collections.Counter()
+    count = collections.Counter(kind(row) for row in picked)
     with (args.out / "rows.jsonl").open("w") as fh:
-        for circuit, faults in by_circuit.items():
-            names = sorted(faults)
-            for fault in rng.sample(names, min(args.per_circuit, len(names))):
-                row = rng.choice(faults[fault])
-                fh.write(json.dumps(row, default=str) + "\n")
-                count[kind(row)] += 1
-    print(f"rows: {sum(count.values())} from {len(by_circuit)} circuits {dict(count)}")
+        for row in picked:
+            fh.write(json.dumps(row, default=str) + "\n")
+    groups = len({str(row["circuit_id"]) for row in picked})
+    print(f"rows: {len(picked)} from {groups} circuit groups {dict(count)}")
 
 
 # ---------------------------------------------------------------------
@@ -480,6 +501,9 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--per-circuit", type=int, default=3)
+    parser.add_argument("--all-problems", action="store_true",
+                        help="rows: every (netlist, fault) problem of the split, not --per-circuit of each group.")
+    parser.add_argument("--split", default="validation", help="rows: the dataset split.")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--name", help="The arm's label in the report (rollout).")
     parser.add_argument("--checkpoint", type=Path)

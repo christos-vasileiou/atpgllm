@@ -150,3 +150,19 @@ def test_rollout_row_reads_the_tool_and_simulates_the_answer(ev, monkeypatch):
     assert row["calls"][1]["detected"] and not row["calls"][1]["malformed"]
     assert row["final_vector"] == {"txreset": 0, "tx1": 0, "tx0": 0, "d": "x", "s": 0}
     assert ev.outcomes(row, 3)["within_2"] and ev.outcomes(row, 3)["first"] == row["calls"][0]["detected"]
+
+
+def test_select_rows_all_problems_one_row_per_netlist_and_fault(ev):
+    # Two netlists in one circuit group share the fault name "sa0 a", and n1 has two pattern rows for it.
+    rows = [{"circuit_id": "g1", "netlist": "module n1; endmodule", "fault": "sa0 a", "input_vector": "p1"},
+            {"circuit_id": "g1", "netlist": "module n1; endmodule", "fault": "sa0 a ", "input_vector": "p2"},
+            {"circuit_id": "g1", "netlist": "module n1; endmodule", "fault": "sa1 a", "input_vector": "p1"},
+            {"circuit_id": "g1", "netlist": "module n2; endmodule", "fault": "sa0 a", "input_vector": "p1"}]
+    import random
+    picked = ev.select_rows(rows, per_circuit=3, rng=random.Random(0), all_problems=True)
+    from atpgllm.multimodal.data import netlist_key
+    assert sorted((netlist_key(r)[:4], r["fault"].strip()) for r in picked) == sorted(
+        (netlist_key(r)[:4], f) for r, f in ((rows[0], "sa0 a"), (rows[2], "sa1 a"), (rows[3], "sa0 a")))
+    assert next(r for r in picked if r["fault"].strip() == "sa0 a" and "n1" in r["netlist"])["input_vector"] == "p1"
+    # The default keeps the old sampling: per circuit group, by fault name.
+    assert len(ev.select_rows(rows, per_circuit=3, rng=random.Random(0))) == 2
