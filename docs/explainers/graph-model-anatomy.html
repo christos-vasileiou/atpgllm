@@ -306,6 +306,21 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
     </ol>
   </section>
 
+  <section id="transformers">
+    <h2>Which transformer is where</h2>
+    <p class="col">Four different transformers appear on this page. Only ModernBERT is pretrained, and it is used during training only.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Part</th><th>What it is</th><th>Used in</th><th>Weights</th><th>At inference</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Fault head</strong></td><td>2-layer transformer encoder, 4 heads, width 256, over the view tokens</td><td>S and S-W only</td><td>From scratch, with the graph model</td><td><span class="pill yes">yes</span></td></tr>
+        <tr><td><strong>Query former</strong></td><td>16 learned queries, 6 layers, 8 heads, width 512, cross-attention to the node vectors every second layer</td><td>Every model (G, A, A2, S, S-W, r3s)</td><td>From scratch, with the graph model</td><td><span class="pill yes">yes</span></td></tr>
+        <tr><td><strong>GTG</strong></td><td>2-layer causal decoder that writes the fact sentence from the queries. It borrows ModernBERT's tokenizer (its word list), not its weights</td><td>Every model</td><td>From scratch</td><td><span class="pill no">training only</span></td></tr>
+        <tr><td><strong>ModernBERT-base</strong></td><td>Pretrained text encoder, 22 layers, width 768 (answerdotai/ModernBERT-base). Reads the fact sentence so GTC and GTM can compare it with the queries</td><td>Every model, training only</td><td>Pretrained, fine-tuned at lr 1e-5, not saved</td><td><span class="pill no">never</span></td></tr>
+      </tbody>
+    </table></div>
+    <p class="meta" style="margin-top:8px">So the small transformer in S and S-W is the fault head, not ModernBERT. ModernBERT never sees the circuit. It only turns the training sentence into a vector.</p>
+  </section>
+
   <section id="examples">
     <h2>Two examples, every output</h2>
     <p class="col">Model A (the sweep encoder) on two of the 603 held-out v5 rows. The model gets only the netlist and the fault. Everything after the netlist is what the model and the scripted search produce, with TetraMAX's answer beside it.</p>

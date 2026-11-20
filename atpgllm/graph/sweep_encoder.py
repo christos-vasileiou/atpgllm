@@ -33,7 +33,7 @@ from torch_geometric.utils import scatter, softmax
 from .gate_features import GateAttributeVocab
 from .netlist_parser import NUM_STRUCTURAL_FEATURES
 from .node_encoder import AttributeDecompositionEncoder
-from .size.trunk import levelize
+from .size.trunk import NUM_LOCAL_FEATURES, levelize, local_features
 
 
 class AttentionSweep(nn.Module):
@@ -133,14 +133,20 @@ class SweepEncoder(nn.Module):
 
     def __init__(self, vocab: GateAttributeVocab, node_dim: int = 256, heads: int = 4,
                  rounds: int = 1, dual: bool = False, per_attr_dim: int = 16,
-                 attr_hidden: int = 128) -> None:
+                 attr_hidden: int = 128, local_features: bool = False) -> None:
+        """``local_features=True`` (arm A-local) replaces the r3s structural
+        features, whose depth and port position are divided by circuit-wide
+        maxima, with arm S's six size-free ones (log levels, log degrees, port
+        flags), computed here from the graph."""
         super().__init__()
         if dual and rounds != 1:
             raise ValueError("dual=True (arm A2) supports rounds=1 only")
-        self.config = {"node_dim": node_dim, "heads": heads, "rounds": rounds, "dual": dual}
-        self.rounds, self.dual = rounds, dual
+        self.config = {"node_dim": node_dim, "heads": heads, "rounds": rounds, "dual": dual,
+                       "local_features": local_features}
+        self.rounds, self.dual, self.local_features = rounds, dual, local_features
         self.attr = AttributeDecompositionEncoder.from_vocab(
-            vocab, per_attr_dim=per_attr_dim, structural_dim=NUM_STRUCTURAL_FEATURES,
+            vocab, per_attr_dim=per_attr_dim,
+            structural_dim=NUM_LOCAL_FEATURES if local_features else NUM_STRUCTURAL_FEATURES,
             hidden_dim=attr_hidden, out_dim=node_dim)
         self.driver_pin_emb = nn.Embedding(vocab.num_pins, node_dim)
         self.sink_pin_emb = nn.Embedding(vocab.num_pins, node_dim)
@@ -163,6 +169,16 @@ class SweepEncoder(nn.Module):
             level, rlevel = levelize(data.edge_index.cpu(), int(data.num_nodes))
         return level.to(data.edge_index.device), rlevel.to(data.edge_index.device)
 
+    def node_features(self, data, level: Tensor, rlevel: Tensor) -> Tensor:
+        """The continuous node features: the r3s five, or arm S's six size-free ones."""
+        if not self.local_features:
+            return data.structural_feats
+        device = data.edge_index.device
+        is_po = data.po_node_mask.bool().cpu()
+        is_pi = ~data.gate_node_mask.bool().cpu() & ~is_po
+        return local_features(data.edge_index.cpu(), int(data.num_nodes), level.cpu(), rlevel.cpu(),
+                              is_pi, is_po).to(device)
+
     def edge_vectors(self, data, with_fault: bool = True) -> Tensor:
         e = self.driver_pin_emb(data.edge_pins[:, 0]) + self.sink_pin_emb(data.edge_pins[:, 1])
         fault_edge = getattr(data, "fault_edge", None)
@@ -178,8 +194,9 @@ class SweepEncoder(nn.Module):
         fault_edge = getattr(data, "fault_edge", None)
         if fault_edge is None:
             fault_edge = data.structural_feats.new_zeros(src.numel())
-        x_good = self.attr(data.gate_attrs, data.structural_feats, torch.zeros_like(fault_feats))
-        x_faulty = self.attr(data.gate_attrs, data.structural_feats, fault_feats)
+        feats = self.node_features(data, level, rlevel)
+        x_good = self.attr(data.gate_attrs, feats, torch.zeros_like(fault_feats))
+        x_faulty = self.attr(data.gate_attrs, feats, fault_feats)
         good, _ = self.fwd(x_good, level, src, dst, self.edge_vectors(data, with_fault=False))
         e = self.edge_vectors(data)
         on_fault_net = fault_edge > 0.5
@@ -202,7 +219,8 @@ class SweepEncoder(nn.Module):
             extra = self._dual(data, level, rlevel)
             x, fwd, bwd = extra.pop("x"), extra.pop("fwd"), extra.pop("bwd")
         else:
-            x = self.attr(data.gate_attrs, data.structural_feats, getattr(data, "fault_feats", None))
+            x = self.attr(data.gate_attrs, self.node_features(data, level, rlevel),
+                          getattr(data, "fault_feats", None))
             e = self.edge_vectors(data)
             for _ in range(self.rounds):
                 fwd, a_fwd = self.fwd(x, level, src, dst, e)

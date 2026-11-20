@@ -17,7 +17,7 @@ cd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cd)
 
 F = ROOT / "runs" / "full_v5"
-ORDER = ["A", "AAB", "A2", "A2AB", "R3S", "G30K", "GAB", "G", "G12", "G18", "SW128", "SW256", "SW64", "SW32",
+ORDER = ["A", "AAB", "A2", "A2AB", "ALOCAL", "R3S", "G30K", "GAB", "G", "G12", "G18", "SW128", "SW256", "SW64", "SW32",
          "SW256_at128", "SW256_at64", "SW256_at32", "S", "SAB"]
 K = (1, 3, 8, 16)
 

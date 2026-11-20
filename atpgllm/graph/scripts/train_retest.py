@@ -149,14 +149,14 @@ class RetestGraphModel(nn.Module):
     def __init__(self, vocab, *, node_dim: int, gin_layers: int, q_hidden: int, slots: int,
                  q_layers: int, text_dim: Optional[int] = None, proj_dim: int = 256,
                  encoder: str = "gin", sweep_heads: int = 4, sweep_rounds: int = 1,
-                 head_layers: int = 2, size_wiring: bool = False) -> None:
+                 head_layers: int = 2, size_wiring: bool = False, local_features: bool = False) -> None:
         super().__init__()
         if encoder == "gin":
             self.encoder = NetlistGraphEncoder(vocab, node_dim=node_dim, gin_hidden_dim=node_dim,
                                                gin_num_layers=gin_layers)
         elif encoder in ("sweep", "sweep2"):
             self.encoder = SweepEncoder(vocab, node_dim=node_dim, heads=sweep_heads, rounds=sweep_rounds,
-                                        dual=encoder == "sweep2")
+                                        dual=encoder == "sweep2", local_features=local_features)
         elif encoder == "size":
             self.encoder = BoundedViewEncoder(vocab, node_dim=node_dim, heads=sweep_heads,
                                               head_layers=head_layers, wiring=size_wiring)
@@ -182,7 +182,8 @@ def build_model_from_args(vocab, args, text_dim: Optional[int] = None) -> "Retes
                              slots=a["slots"], q_layers=a["q_layers"], text_dim=text_dim,
                              encoder=a.get("encoder", "gin"), sweep_heads=a.get("sweep_heads", 4),
                              sweep_rounds=a.get("sweep_rounds", 1), head_layers=a.get("head_layers", 2),
-                             size_wiring=a.get("size_wiring", False))
+                             size_wiring=a.get("size_wiring", False),
+                             local_features=a.get("local_features", False))
     # Loaders build their graphs with ProblemGraphs(view=model.view_options).
     model.view_options = view_options(a)
     return model
@@ -343,6 +344,8 @@ def main() -> None:
                     help="size encoder: a fault sweep over the view's own edges before the fault head (arm S-W).")
     ap.add_argument("--sweep-heads", type=int, default=4)
     ap.add_argument("--sweep-rounds", type=int, default=1)
+    ap.add_argument("--local-features", action="store_true",
+                    help="sweep and sweep2: arm S's six size-free node features in place of the r3s five (arm A-local)")
     ap.add_argument("--sp-weight", type=float, default=1.0)
     ap.add_argument("--query-weight", type=float, default=1.0)
     ap.add_argument("--collapse-weight", type=float, default=1.0)
