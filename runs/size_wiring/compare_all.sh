@@ -1,5 +1,5 @@
 #!/bin/bash
-# Paired comparisons for the S-W arms on the 603 v5 rows, for every pair whose decoder results exist.
+# Paired comparisons for the S-W arms on the 603 v5 rows, for every pair whose scripted search results exist.
 # Questions: does the wiring sweep help at the same cap (S vs SW256)? How does detection fall with the
 # cap when the model is trained at that cap (SW256 vs SW128, SW64, SW32)? Is training at a small cap
 # better than capping the cap-256 model at test time (SW<c> vs SW256_at<c>)?
@@ -15,11 +15,12 @@ declare -A DIR=([R3S]=$M/libatpgllm_sweep-encoder/runs/sweep_eval/R3S [A]=$M/lib
 for a in SW256 SW128 SW64 SW32; do DIR[$a]=$W/$a/eval; done
 for c in 128 64 32; do DIR[SW256_at$c]=$W/SW256_at$c/eval; done
 PAIRS="S:SW256 SAB:SW256 A:SW256 R3S:SW256 S:SW128 S:SW64 S:SW32 SW256:SW128 SW256:SW64 SW256:SW32 SW256_at128:SW128 SW256_at64:SW64 SW256_at32:SW32 SW256:SW256_at128 SW256:SW256_at64 SW256:SW256_at32"
+has_search() { ls "$1"/decoder*.jsonl "$1"/search*.jsonl 2>/dev/null | grep -q . ; }  # decoder*: files before 11-20
 mkdir -p $W/compare
 for p in $PAIRS; do
     base=${p%%:*} arm=${p##*:}
-    [ -s "${DIR[$base]}/decoder.jsonl" ] && [ -s "${DIR[$arm]}/decoder.jsonl" ] || continue
-    python scripts/eval/compare_decoders.py --base "${DIR[$base]}" --arm "${DIR[$arm]}" --rows "${DIR[$arm]}/rows.jsonl" \
+    has_search "${DIR[$base]}" && has_search "${DIR[$arm]}" || continue
+    python scripts/eval/compare_search.py --base "${DIR[$base]}" --arm "${DIR[$arm]}" --rows "${DIR[$arm]}/rows.jsonl" \
         --per-problem "${DIR[$arm]}/reach_v5_problems.jsonl" --attempts 1 3 8 16 \
         --out "$W/compare/${arm}_vs_${base}.json" 2>&1 | grep -E "^(all|kind)" | sed "s/^/$arm vs $base: /"
 done

@@ -73,12 +73,12 @@ run_eval() {
             --shard "$shard" --device cpu > "$hints/logs/validation_${shard}_retry.log" 2>&1; }
     done
     echo "[stage-ab] hints done $(date -Is): $(cat "$hints"/validation_*.jsonl | wc -l) problems"
-    python scripts/eval/hint_arms_eval.py decoder --out "$ev" --hints "$hints" --labels "$LABELS" --attempts 16
-    echo "[stage-ab] decoder done $(date -Is)"
+    python scripts/eval/hint_arms_eval.py search --out "$ev" --hints "$hints" --labels "$LABELS" --attempts 16
+    echo "[stage-ab] search done $(date -Is)"
     OMP_NUM_THREADS=8 python scripts/eval/reach_by_hops.py "$ckpt" "$LABELS" --split validation --every 3 \
         --threads 8 --out "$ev/reach_v5.json" --per-problem "$ev/reach_v5_problems.jsonl" > "$ev/reach_v5.log" 2>&1
     echo "[stage-ab] reach done $(date -Is)"
-    python scripts/eval/compare_decoders.py --base "$R3S_BASE" --arm "$ev" --rows "$ev/rows.jsonl" \
+    python scripts/eval/compare_search.py --base "$R3S_BASE" --arm "$ev" --rows "$ev/rows.jsonl" \
         --per-problem "$ev/reach_v5_problems.jsonl" --attempts 1 3 8 16 --out "$ev/compare_vs_r3s.json"
     echo "[stage-ab] eval done $(date -Is)"
 }

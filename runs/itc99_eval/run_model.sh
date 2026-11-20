@@ -1,5 +1,5 @@
 #!/bin/bash
-# ITC'99 test set (user go 2026-11-19): one graph model's hints and the scripted decoder
+# ITC'99 test set (user go 2026-11-19): one graph model's hints and the scripted search
 # with 16 attempts on every evaluation row, fast simulator, on CPU. Same chain as the
 # 603-row v5 evaluation, without reach by hops.
 #
@@ -50,8 +50,8 @@ for s in $(seq 0 $((shards - 1))); do
 done
 for s in $(seq 0 $((shards - 1))); do wait "${pids[$s]}" || echo "[itc99-eval] hint shard $s failed"; done
 echo "[itc99-eval] hints done $(date -Is): $(cat "$E"/hints/validation_*.jsonl | wc -l) problems"
-python scripts/eval/hint_arms_eval.py decoder --out "$E" --hints "$E/hints" --labels "$LABELS" --attempts 16 \
-    > "$E/decoder.log" 2>&1
-echo "[itc99-eval] decoder done $(date -Is)"
+python scripts/eval/hint_arms_eval.py search --out "$E" --hints "$E/hints" --labels "$LABELS" --attempts 16 \
+    > "$E/search.log" 2>&1
+echo "[itc99-eval] search done $(date -Is)"
 python runs/itc99_eval/report.py "$E" > "$E/report.txt"
 echo "[itc99-eval] done $(date -Is)"

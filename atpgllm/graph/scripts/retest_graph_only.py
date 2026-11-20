@@ -9,7 +9,7 @@ Policies, all sharing the same random bits for free inputs:
 - ``model``: care and value heads, random fill
 - ``random``: every input random (the floor)
 - ``oracle``: care and value frequencies from the labels, random fill
-  (a check on the decoder and the simulator, should be near 1.0)
+  (a check on the scripted search and the simulator, should be near 1.0)
 
 G1 passes when internal-fault detection of ``model`` beats ``random`` by at
 least ``--g1-margin`` (10 points in the plan). G2 reads the query collapse

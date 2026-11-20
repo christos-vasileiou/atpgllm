@@ -1,7 +1,7 @@
 """Hint arms on v5: what does Granite add to the graph model's hint?
 
 The step 40 check of 11-12 scored only the first tool call, where the hint
-arm sat level with the graph decoder alone. This script lets each arm use
+arm sat level with the scripted search alone. This script lets each arm use
 the tool: a rollout is the model's turns with the fault simulator answering
 its calls, up to ``--max-tool-calls``, then its final answer. All passes
 write into ``--out`` and skip finished rows when run again.
@@ -13,9 +13,10 @@ write into ``--out`` and skip finished rows when run again.
     Greedy rollouts of one arm (``--name``). Per row: every call's vector
     and whether the simulator saw the fault detected, and the final answer's
     vector, simulated the same way (x stays unknown).
-``decoder`` (simulator)
-    The graph model alone on the same rows. ``attempt 1`` is its plain hint
-    as a vector. Attempts 2 and up change one decision of that hint each,
+``search`` (simulator; ``decoder`` before 2026-11-20)
+    The scripted search: the graph model alone on the same rows, with fixed
+    rules and no weights (it was called the decoder, but it is not a neural
+    network). ``attempt 1`` is the base pattern, the plain hint as a vector. Attempts 2 and up change one decision of that hint each,
     least sure first (flip a value close to a coin flip, or set an input it
     left out with a care probability under 0.5): a retry policy that needs
     no language model, so a rollout's gain from retries can be compared with
@@ -288,8 +289,9 @@ def run_rollout(args) -> None:
 # Graph model alone
 # ---------------------------------------------------------------------
 
-def decoder_attempts(rich: Dict[str, Any], inputs: List[str], attempts: int) -> List[Dict[str, Any]]:
-    """The plain hint as a vector, then one changed decision per attempt.
+def scripted_search_patterns(rich: Dict[str, Any], inputs: List[str], attempts: int) -> List[Dict[str, Any]]:
+    """The scripted search: the base pattern (the plain hint as a vector), then
+    one changed decision per attempt.
 
     Candidates, least sure first: flip the value of a suggested input (score
     1 at a coin flip, 0 at a certain value), or set an input the hint left
@@ -313,7 +315,10 @@ def decoder_attempts(rich: Dict[str, Any], inputs: List[str], attempts: int) -> 
     return vectors
 
 
-def run_decoder(args) -> None:
+decoder_attempts = scripted_search_patterns  # the name before 2026-11-20
+
+
+def run_search(args) -> None:
     from atpgllm.multimodal.data import netlist_key
 
     records = load_rows(args.out)
@@ -331,7 +336,7 @@ def run_decoder(args) -> None:
                 key = (head["netlist_key"], head["fault"])
                 if key in wanted:
                     problems[key] = head
-    out_path = shard_file(args.out, "decoder", args)
+    out_path = shard_file(args.out, "search", args)
     done = r6._done(out_path, lambda r: r["row"])
     started = time.time()
     with out_path.open("a") as fh:
@@ -347,7 +352,7 @@ def run_decoder(args) -> None:
                 fh.write(json.dumps({**base, "rejected": True}) + "\n")
                 continue
             inputs = r6.inputs_of(record)
-            vectors = decoder_attempts(hint["rich"], inputs, args.attempts)
+            vectors = scripted_search_patterns(hint["rich"], inputs, args.attempts)
             detected = [r6._simulate(record, vector)[0] for vector in vectors]
             vote = {n: (int(problem["one_freq"].get(n, 0) >= 0.5)
                         if problem["care_freq"].get(n, 0) >= 0.5 else "x") for n in inputs}
@@ -355,7 +360,7 @@ def run_decoder(args) -> None:
                                  "answer_key": r6._simulate(record, vote)[0]}) + "\n")
             fh.flush()
             if index % 50 == 0:
-                print(f"decoder row {index}/{len(records)} {time.time() - started:.0f}s", flush=True)
+                print(f"search row {index}/{len(records)} {time.time() - started:.0f}s", flush=True)
 
 
 # ---------------------------------------------------------------------
@@ -401,7 +406,7 @@ def build_report(out: Path, calls: int, base: Optional[List[Path]] = None,
                  only: Optional[List[str]] = None) -> Dict[str, Any]:
     """``base`` holds earlier evaluations of the same rows: a method's rows
     come from there unless a later folder (``out`` last) has a newer result
-    of the row. ``only`` keeps the named arms and leaves the graph decoder out."""
+    of the row. ``only`` keeps the named arms and leaves the scripted search out."""
     places = list(base or []) + [out]
 
     def read(prefix: str) -> Dict[int, dict]:
@@ -416,9 +421,9 @@ def build_report(out: Path, calls: int, base: Optional[List[Path]] = None,
     for name in sorted(names):
         if not only or name in only:
             methods[name] = read(f"rollout_{name}")
-    rows = {} if only else read("decoder")
+    rows = {} if only else {**read("decoder"), **read("search")}   # decoder: files before 11-20
     if rows:
-        methods["graph_decoder"] = rows
+        methods["scripted_search"] = rows
         methods["answer_key"] = {i: {**r, "attempts": [r["answer_key"]]} for i, r in rows.items()}
     shared = set.intersection(*(set(rows) for rows in methods.values())) if methods else set()
     measures = ["first"] + [f"within_{k}" for k in range(2, calls + 1)] + ["final"]
@@ -495,9 +500,13 @@ def run_report(args) -> None:
     print(markdown(report))
 
 
+# ``decoder`` is the name of the search pass before 2026-11-20.
+PASSES = {"rows": run_rows, "rollout": run_rollout, "search": run_search, "decoder": run_search, "report": run_report}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("pass_", metavar="pass", choices=("rows", "rollout", "decoder", "report"))
+    parser.add_argument("pass_", metavar="pass", choices=tuple(PASSES))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--per-circuit", type=int, default=3)
@@ -509,7 +518,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--adapter", type=Path)
     parser.add_argument("--hints", type=Path,
-                        help="rollout: replaces the path the arm trained with. decoder: the hint files.")
+                        help="rollout: replaces the path the arm trained with. search: the hint files.")
     parser.add_argument("--labels", type=Path, nargs="+", default=[])
     parser.add_argument("--max-tool-calls", type=int, default=3)
     parser.add_argument("--max-completion-tokens", type=int, default=4096)
@@ -526,13 +535,13 @@ def main() -> None:
     parser.add_argument("--base", type=Path, nargs="*",
                         help="report: earlier evaluations of the same rows that --out overlays.")
     parser.add_argument("--methods", nargs="*",
-                        help="report: only these arms, without the graph decoder (a comparison "
+                        help="report: only these arms, without the scripted search (a comparison "
                              "of arms scored on a part of the rows).")
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--limit", type=int, default=0)
     args = parser.parse_args()
-    {"rows": run_rows, "rollout": run_rollout, "decoder": run_decoder, "report": run_report}[args.pass_](args)
+    PASSES[args.pass_](args)
 
 
 if __name__ == "__main__":

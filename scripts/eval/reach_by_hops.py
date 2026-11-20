@@ -16,7 +16,7 @@ precision, false positive rate and base rate of the care pointer at 0.5.
 problems whose care inputs are all marked and right, split by whether the
 farthest care input is within 6 hops. ``--per-problem`` writes one row per
 problem with ``max_care_hops`` (-1 when no input is a care bit), for
-``compare_decoders.py``.
+``compare_search.py``.
 """
 
 from __future__ import annotations

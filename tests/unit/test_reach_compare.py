@@ -25,7 +25,7 @@ def reach():
 
 @pytest.fixture(scope="module")
 def cmp():
-    return _load("compare_decoders")
+    return _load("compare_search")
 
 
 def test_hops_from_undirected(reach):
@@ -120,3 +120,9 @@ def test_netlist_coverage_splits_netlists_of_one_circuit_group(cmp):
     assert out["netlists"] == 2 and out["circuits"] == 1 and out["base"] == 0.5
     report = cmp.compare(rows, rows, attempts=[1], resamples=50, netlist_of=netlist_of)
     assert report["all"]["coverage_within_1"]["base"] == 0.5
+
+
+def test_load_search_reads_new_and_old_file_names(cmp, tmp_path):
+    (tmp_path / "search.s0.jsonl").write_text('{"row": 0, "circuit_id": "c", "attempts": [true]}\n')
+    (tmp_path / "decoder.s1.jsonl").write_text('{"row": 1, "circuit_id": "c", "attempts": [false]}\n')
+    assert sorted(cmp.load_search(str(tmp_path))) == [0, 1]

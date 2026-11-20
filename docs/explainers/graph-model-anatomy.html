@@ -109,13 +109,13 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
   <header>
     <div class="eyebrow">Language of Test · graph side of the BRIDGES re-test</div>
     <h1>Graph Model Anatomy</h1>
-    <p class="lede">How the graph models turn a netlist and one stuck-at fault into a test pattern. This page covers the encoders G, A, A2, S and S-W, the query former, every head, the decoder, and how each part scales.</p>
+    <p class="lede">How the graph models turn a netlist and one stuck-at fault into a test pattern. This page covers the encoders G, A, A2, S and S-W, the query former, every head, the scripted search, and how each part scales.</p>
     <p class="meta">Built from the code on 2026-11-19 (branches <code>stage-ab</code> and <code>size-wiring</code>). Detection figures are first-call rates on the 603 held-out v5 rows.</p>
   </header>
 
   <section>
     <h2>What goes in and what comes out</h2>
-    <p class="col">The model reads the circuit's structure and the fault, and predicts which inputs must be set and to what. A scripted decoder turns that prediction into a pattern, and the fast simulator checks whether the pattern detects the fault.</p>
+    <p class="col">The model reads the circuit's structure and the fault, and predicts which inputs must be set and to what. A scripted search, plain code with no weights, turns that prediction into a pattern, and the fast simulator checks whether the pattern detects the fault.</p>
     <div class="frame" role="img" aria-label="Pipeline from netlist and fault to a checked test pattern">
       <svg viewBox="0 0 1160 230" xmlns="http://www.w3.org/2000/svg">
         <defs>
@@ -146,13 +146,14 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
         <rect class="box" x="752" y="40" width="140" height="104" rx="8"/>
         <text x="822" y="68" text-anchor="middle" font-weight="600">Heads</text>
         <text x="822" y="90" text-anchor="middle" class="small">care and value</text>
-        <text x="822" y="106" text-anchor="middle" class="small">for the decoder</text>
+        <text x="822" y="106" text-anchor="middle" class="small">for the search</text>
         <text x="822" y="122" text-anchor="middle" class="small">others train only</text>
 
         <rect class="box" x="922" y="40" width="110" height="104" rx="8"/>
-        <text x="977" y="68" text-anchor="middle" font-weight="600">Decoder</text>
-        <text x="977" y="90" text-anchor="middle" class="small">a pattern per</text>
-        <text x="977" y="106" text-anchor="middle" class="small">attempt, 16 max</text>
+        <text x="977" y="68" text-anchor="middle" font-weight="600">Scripted</text>
+        <text x="977" y="86" text-anchor="middle" font-weight="600">search</text>
+        <text x="977" y="106" text-anchor="middle" class="small">a pattern per</text>
+        <text x="977" y="122" text-anchor="middle" class="small">attempt, 16 max</text>
 
         <rect class="box ok" x="1052" y="40" width="96" height="104" rx="8"/>
         <text x="1100" y="68" text-anchor="middle" font-weight="600">Fast</text>
@@ -218,7 +219,7 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
       <li><strong>Trunk, once per circuit.</strong> A's forward and backward sweep on the gate type and six local features: log level, log reverse level, log fan-in and fan-out, and input and output flags. No feature is divided by a circuit-wide maximum, so a gate keeps its vector when the circuit around it grows. The trunk never sees the fault.</li>
       <li><strong>View, per fault.</strong> The fault net, its fan-in, the paths to the outputs, the side inputs of the path gates and their fan-in cones, nearest first, up to 256 nets. Inputs of view gates that do not fit become side tokens, up to 64. On v5 the view holds 94.5% of the care mass.</li>
       <li><strong>Fault head, per fault.</strong> A 2-layer transformer over the view tokens. Each token carries its trunk vector, a role (fault, fanin, path or side), its log hop distance to the fault, and on the fault token the stuck value. Four summary tokens come from the circuit's cut spectrum.</li>
-      <li><strong>Queries read the view only.</strong> Nodes outside the view keep their fault-free trunk vectors. Pointers cannot choose them, and the decoder can only set inputs inside the view.</li>
+      <li><strong>Queries read the view only.</strong> Nodes outside the view keep their fault-free trunk vectors. Pointers cannot choose them, and the scripted search can only set inputs inside the view.</li>
     </ol>
     <p class="col" style="margin-top:14px">The fault head treats the view as a set of tokens. It knows each token's role and distance from the fault, but not which token drives which. The example below is the circuit from the unit tests, with the fault stuck at 0 on <code>n1</code>.</p>
     <div class="frame" role="img" aria-label="The same view tokens without wiring for S and with wiring for S-W">
@@ -271,13 +272,13 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
 
   <section>
     <h2>Every head</h2>
-    <p class="col">The training loss is the plain sum of the nine Stage B losses. Only the care and value heads reach the decoder.</p>
+    <p class="col">The training loss is the plain sum of the nine Stage B losses. Only the care and value heads reach the scripted search.</p>
     <div class="tablewrap">
       <table>
         <thead><tr><th>Head</th><th>Reads</th><th>Predicts</th><th>Loss</th><th>Used after training</th></tr></thead>
         <tbody>
-          <tr><td><strong>care</strong> pointer</td><td>care queries against every input node</td><td>how often TetraMAX's patterns for this fault set each input (care frequency)</td><td><code>care</code>, soft binary cross-entropy</td><td><span class="pill yes">decoder</span> sets inputs at 0.5 or more</td></tr>
-          <tr><td><strong>value</strong></td><td>each input node with a summary of the care queries</td><td>how often that input is 1 when it is set</td><td><code>value</code>, cross-entropy weighted by care</td><td><span class="pill yes">decoder</span> picks the values, retries flip the least sure</td></tr>
+          <tr><td><strong>care</strong> pointer</td><td>care queries against every input node</td><td>how often TetraMAX's patterns for this fault set each input (care frequency)</td><td><code>care</code>, soft binary cross-entropy</td><td><span class="pill yes">search</span> sets inputs at 0.5 or more</td></tr>
+          <tr><td><strong>value</strong></td><td>each input node with a summary of the care queries</td><td>how often that input is 1 when it is set</td><td><code>value</code>, cross-entropy weighted by care</td><td><span class="pill yes">search</span> picks the values, retries flip the least sure</td></tr>
           <tr><td><strong>obs</strong> pointer</td><td>obs queries against every output node</td><td>which outputs see the fault effect</td><td><code>obs</code>, soft binary cross-entropy</td><td><span class="pill part">text hint</span> the "observe at" line for Granite</td></tr>
           <tr><td><strong>path</strong> pointer</td><td>path queries against every gate</td><td>which gates carry the fault effect (from <code>fault_propagation_gates</code>)</td><td><code>path</code>, soft binary cross-entropy</td><td><span class="pill no">training only</span></td></tr>
           <tr><td><strong>sp</strong></td><td>every node vector</td><td>signal probability of the net each node drives</td><td><code>sp</code>, mean squared error</td><td><span class="pill no">training only</span></td></tr>
@@ -291,11 +292,12 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
         </tbody>
       </table>
     </div>
-    <p class="meta" style="margin-top:8px">The fact text names only ports: "Fault sa0 n1. Set a=1, b=1. 2 of 4 inputs are free. Observed at y." The text heads shape the queries during training, but the decoder never reads text. Training fine-tunes ModernBERT but the checkpoints do not save it, so GTC and GTM cannot be run on new examples. GTG can, because it reads only the queries.</p>
+    <p class="meta" style="margin-top:8px">The fact text names only ports: "Fault sa0 n1. Set a=1, b=1. 2 of 4 inputs are free. Observed at y." The text heads shape the queries during training, but the scripted search never reads text. Training fine-tunes ModernBERT but the checkpoints do not save it, so GTC and GTM cannot be run on new examples. GTG can, because it reads only the queries.</p>
   </section>
 
   <section>
-    <h2>The decoder</h2>
+    <h2>The scripted search</h2>
+    <p class="meta" style="margin:0 0 10px">Called "the decoder" before 2026-11-20. It is about 20 lines of fixed rules, not a neural network, and it has no weights.</p>
     <ol class="steps">
       <li>Every input with care probability 0.5 or more is set to its predicted value. Every other input is left as x.</li>
       <li>That pattern is attempt 1. "Detected on first call" means attempt 1 detects the fault.</li>
@@ -306,7 +308,7 @@ footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
 
   <section id="examples">
     <h2>Two examples, every output</h2>
-    <p class="col">Model A (the sweep encoder) on two of the 603 held-out v5 rows. The model gets only the netlist and the fault. Everything after the netlist is what the model and the decoder produce, with TetraMAX's answer beside it.</p>
+    <p class="col">Model A (the sweep encoder) on two of the 603 held-out v5 rows. The model gets only the netlist and the fault. Everything after the netlist is what the model and the scripted search produce, with TetraMAX's answer beside it.</p>
 
     <div class="example">
       <h3>Example 1: eq2_sop_amisha, fault sa0 n5 (net n5 stuck at 0)</h3>
@@ -317,7 +319,7 @@ INVxp33   U5 ( .A(b_amisha[1]), .Y(n6) );
 NOR2xp33  U6 ( .A(a_amisha[0]), .B(b_amisha[1]), .Y(n5) );
 OAI22xp33 U7 ( .A1(n6), .A2(a_amisha[1]), .B1(n5), .B2(b_amisha[0]), .Y(n4) );
 AOI221xp5 U8 ( .A1(n6), .A2(a_amisha[1]), .B1(b_amisha[0]), .B2(n5), .C(n4), .Y(aeqb_amisha) );</pre>
-      <div class="label">Care and value heads (what the decoder uses)</div>
+      <div class="label">Care and value heads (what the scripted search uses)</div>
       <div class="tablewrap"><table>
         <thead><tr><th>Input</th><th class="num">care</th><th class="num">P(1)</th><th>Model sets</th><th>TetraMAX, 2 patterns</th></tr></thead>
         <tbody>
@@ -334,7 +336,7 @@ AOI221xp5 U8 ( .A1(n6), .A2(a_amisha[1]), .B1(b_amisha[0]), .B2(n5), .C(n4), .Y(
       <div class="quote">Fault sa0 n5. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.</div>
       <div class="label">Hint text Granite reads (a template over the heads, not GTG)</div>
       <div class="quote">a_amisha[0]=0 a_amisha[1]=0? b_amisha[0]=0? b_amisha[1]=0 // observe at: aeqb_amisha</div>
-      <div class="label">Decoder and simulator</div>
+      <div class="label">Scripted search and simulator</div>
       <p>Attempt 1: a_amisha=00, b_amisha=00, <span class="good">detected</span>.</p>
     </div>
 
@@ -368,7 +370,7 @@ NOR3xp33  U18 ( .A(pb[1]), .B(pb[3]), .C(n10), .Y(out[0]) );        (pb = player
       <div class="quote">Fault sa1 n7. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1], out[2]. Difficulty easy.</div>
       <div class="label">Hint text Granite reads</div>
       <div class="quote">player_button[0]=0 player_button[1]=0? player_button[2]=0? player_button[3]=1? player_button[4]=1? // observe at: out[1] out[2]</div>
-      <div class="label">Decoder and simulator</div>
+      <div class="label">Scripted search and simulator</div>
       <p>Attempt 1: 0 0 0 1 1, <span class="bad">not detected</span>. Attempt 2 flips player_button[4]: 0 0 0 1 0, <span class="good">detected</span>.</p>
       <p class="col">Why attempt 1 failed: TetraMAX sets player_button[3] and player_button[4] to 1 in half of its patterns each. The model learned those halves (0.58 and 0.54), and rounding both up gives a pattern that does not detect the fault. A probability per input cannot say "one of these two, not both".</p>
     </div>
@@ -385,10 +387,10 @@ NOR3xp33  U18 ( .A(pb[1]), .B(pb[3]), .C(n10), .Y(out[0]) );        (pb = player
       <tbody>
         <tr><td>Text</td><td>The hint line, written by a template from the care, value and observe heads</td><td class="num">66.7%</td></tr>
         <tr><td>Latent</td><td>The 16 query vectors, projected into Granite's embedding space</td><td class="num">49.9% alone, 65.8% with the hint</td></tr>
-        <tr><td>No LLM</td><td>The scripted decoder on the same heads</td><td class="num">73.1%</td></tr>
+        <tr><td>No LLM</td><td>The scripted search on the same heads</td><td class="num">73.1%</td></tr>
       </tbody>
     </table></div>
-    <p class="meta" style="margin-top:8px">603 v5 rows, Granite at step 40, graph side from r3s, measured 2026-11-16 and 11-17 (model A's own decoder reaches 79.4%). The latent way does carry the graph: with the graph vectors set to zero, latent alone falls from 51.2% to 10.0% on 201 rows. But it adds nothing on top of the text hint, and both trail the decoder that reads the heads directly.</p>
+    <p class="meta" style="margin-top:8px">603 v5 rows, Granite at step 40, graph side from r3s, measured 2026-11-16 and 11-17 (model A with the scripted search reaches 79.4%). The latent way does carry the graph: with the graph vectors set to zero, latent alone falls from 51.2% to 10.0% on 201 rows. But it adds nothing on top of the text hint, and both trail the scripted search that reads the heads directly.</p>
 
     <details style="margin-top:12px">
       <summary>Every exported number for both examples (JSON, also at runs/examples/examples_A.json in libatpgllm_size-wiring). Its GTC and GTM scores use stock ModernBERT and mean nothing.</summary>
@@ -522,7 +524,7 @@ NOR3xp33  U18 ( .A(pb[1]), .B(pb[3]), .C(n10), .Y(out[0]) );        (pb = player
     }
    ],
    "hint_text_for_granite": "a_amisha[0]=0 a_amisha[1]=0? b_amisha[0]=0? b_amisha[1]=0\n// observe at: aeqb_amisha",
-   "decoder_attempts": [
+   "scripted_search_attempts": [
     {
      "attempt": 1,
      "pattern": {
@@ -740,7 +742,7 @@ NOR3xp33  U18 ( .A(pb[1]), .B(pb[3]), .C(n10), .Y(out[0]) );        (pb = player
     }
    ],
    "hint_text_for_granite": "player_button[0]=0 player_button[1]=0? player_button[2]=0? player_button[3]=1? player_button[4]=1?\n// observe at: out[1] out[2]",
-   "decoder_attempts": [
+   "scripted_search_attempts": [
     {
      "attempt": 1,
      "pattern": {
@@ -865,7 +867,7 @@ NOR3xp33  U18 ( .A(pb[1]), .B(pb[3]), .C(n10), .Y(out[0]) );        (pb = player
       <li>S's view and fault head: <code>atpgllm/graph/size/fovea.py</code>, <code>size/problem_view.py</code>, <code>size/fault_head.py</code></li>
       <li>Query former, pointer and value heads, text generator: <code>atpgllm/graph/retest_qformer.py</code></li>
       <li>Losses and training: <code>atpgllm/graph/scripts/train_retest.py</code>. Stage A: <code>atpgllm/graph/pretrain.py</code> and <code>scripts/train_stage_a.py</code></li>
-      <li>Hints and decoder: <code>atpgllm/graph/scripts/retest_hints.py</code>, <code>scripts/eval/hint_arms_eval.py</code></li>
+      <li>Hints and scripted search: <code>atpgllm/graph/scripts/retest_hints.py</code>, <code>scripts/eval/hint_arms_eval.py</code></li>
       <li>Designs: <code>docs/superpowers/specs/2026-11-17-sweep-encoder-design.md</code>, <code>2026-11-18-size-arm-design.md</code>, <code>2026-11-19-size-wiring-design.md</code></li>
     </ul>
   </section>

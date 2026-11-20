@@ -55,13 +55,13 @@ run_eval() {
             --shard "$shard" --device cpu "${capflag[@]}" > "$hints/logs/validation_${shard}_retry.log" 2>&1; }
     done
     echo "[size-wiring] hints done $(date -Is): $(cat "$hints"/validation_*.jsonl | wc -l) problems"
-    python scripts/eval/hint_arms_eval.py decoder --out "$ev" --hints "$hints" --labels "$LABELS" --attempts 16
-    echo "[size-wiring] decoder done $(date -Is)"
+    python scripts/eval/hint_arms_eval.py search --out "$ev" --hints "$hints" --labels "$LABELS" --attempts 16
+    echo "[size-wiring] search done $(date -Is)"
     OMP_NUM_THREADS=8 python scripts/eval/reach_by_hops.py "$ckpt" "$LABELS" --split validation --every 3 \
         --threads 8 "${capflag[@]}" --out "$ev/reach_v5.json" --per-problem "$ev/reach_v5_problems.jsonl" \
         > "$ev/reach_v5.log" 2>&1
     echo "[size-wiring] reach done $(date -Is)"
-    python scripts/eval/compare_decoders.py --base "$R3S_BASE" --arm "$ev" --rows "$ev/rows.jsonl" \
+    python scripts/eval/compare_search.py --base "$R3S_BASE" --arm "$ev" --rows "$ev/rows.jsonl" \
         --per-problem "$ev/reach_v5_problems.jsonl" --attempts 1 3 8 16 --out "$ev/compare_vs_r3s.json"
     echo "[size-wiring] eval done $(date -Is)"
 }

@@ -1,7 +1,9 @@
-"""Paired comparison of two graph decoder runs on the same evaluation rows.
+"""Paired comparison of two scripted search runs on the same evaluation rows.
 
-Each run directory holds the ``decoder*.jsonl`` rows that
-``hint_arms_eval.py decoder`` writes (one per evaluation row: circuit, kind
+The scripted search was called the decoder before 2026-11-20 (this script was
+``compare_decoders.py``). Each run directory holds the ``search*.jsonl`` rows
+that ``hint_arms_eval.py search`` writes, or the ``decoder*.jsonl`` of runs
+from before the rename (one per evaluation row: circuit, kind
 and one detection flag per attempt). Rows pair by their ``row`` index, so both
 runs must use the same ``rows.jsonl``. For each attempt budget k the script
 gives detection within k attempts for both runs and the arm minus base
@@ -13,7 +15,7 @@ each problem counted once, then the mean over netlists. Every netlist weighs
 the same however many faults it has. Netlists come from ``--rows``
 (``netlist_key``); without it the circuit group stands in for the netlist.
 
-    PYTHONPATH=$PWD python scripts/eval/compare_decoders.py --base runs/sweep_eval/G \\
+    PYTHONPATH=$PWD python scripts/eval/compare_search.py --base runs/sweep_eval/G \\
         --arm runs/sweep_eval/A --rows runs/sweep_eval/G/rows.jsonl \\
         --per-problem runs/sweep_eval/reach_A_v5_problems.jsonl --attempts 1 3 8 16 --out cmp.json
 
@@ -32,14 +34,20 @@ import random
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
 
-def load_decoder(directory: str) -> Dict[int, dict]:
+def load_search(directory: str) -> Dict[int, dict]:
+    """Scripted search rows of a run, from ``search*.jsonl`` and the
+    ``decoder*.jsonl`` files written before the rename."""
     rows: Dict[int, dict] = {}
-    for path in sorted(glob.glob(os.path.join(directory, "decoder*.jsonl"))):
+    paths = glob.glob(os.path.join(directory, "decoder*.jsonl")) + glob.glob(os.path.join(directory, "search*.jsonl"))
+    for path in sorted(paths):
         for line in open(path):
             r = json.loads(line)
             if not r.get("rejected") and "attempts" in r:
                 rows[int(r["row"])] = r
     return rows
+
+
+load_decoder = load_search  # the name before 2026-11-20
 
 
 def detected_within(row: dict, k: int) -> bool:
@@ -186,7 +194,7 @@ def main() -> None:
     args = ap.parse_args()
     hops = hops_by_row(args.rows, args.per_problem) if args.per_problem else None
     netlist_of = netlists_by_row(args.rows) if args.rows else None
-    report = compare(load_decoder(args.base), load_decoder(args.arm), args.attempts, hops, args.resamples, netlist_of)
+    report = compare(load_search(args.base), load_search(args.arm), args.attempts, hops, args.resamples, netlist_of)
     json.dump({"base": args.base, "arm": args.arm, "report": report}, open(args.out, "w"), indent=1)
     for group, line in report.items():
         for prefix, label in (("within_", "rows"), ("coverage_within_", "netlists")):

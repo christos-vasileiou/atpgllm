@@ -3,7 +3,7 @@
 For each row: the circuit and fault (input), then the model's outputs: care and value per input,
 path per gate, observation per output, the three text heads (GTG writes a sentence from the
 queries; GTC and GTM score how well a sentence fits the graph), the hint text Granite would read,
-and the scripted decoder's attempts with the simulator's verdict. Labels from TetraMAX patterns
+and the scripted search's patterns with the simulator's verdict. Labels from TetraMAX patterns
 are kept beside each output.
 
 GTC and GTM need the text encoder they were trained with. train_retest fine-tunes ModernBERT
@@ -43,7 +43,7 @@ def r(x, n=3):
 @torch.no_grad()
 def main():
     import retest_r6 as r6
-    from hint_arms_eval import decoder_attempts
+    from hint_arms_eval import scripted_search_patterns
     from transformers import AutoTokenizer
 
     ap = argparse.ArgumentParser()
@@ -139,7 +139,7 @@ def main():
 
         hint, rich = decode(model, g, torch.device("cpu"))
         ins = r6.inputs_of(rec)
-        attempts = decoder_attempts(rich, ins, 16)
+        attempts = scripted_search_patterns(rich, ins, 16)
         verdicts = [r6._simulate(rec, v)[0] for v in attempts]
         out.append({
             "row": i, "circuit": rec["module_name"], "fault": p["fault"], "difficulty": rec.get("difficulty"),
@@ -149,7 +149,7 @@ def main():
             "gtg_generated": generated, "gtg_token_accuracy_on_label": token_acc,
             "text_heads": text_heads,
             "hint_text_for_granite": rich_hint_text(rich),
-            "decoder_attempts": [{"attempt": k + 1, "pattern": v, "detected": d} for k, (v, d) in enumerate(zip(attempts, verdicts))],
+            "scripted_search_attempts": [{"attempt": k + 1, "pattern": v, "detected": d} for k, (v, d) in enumerate(zip(attempts, verdicts))],
             "first_detecting_attempt": next((k + 1 for k, d in enumerate(verdicts) if d), None),
         })
     Path(args.out).write_text(json.dumps({"checkpoint": args.checkpoint,

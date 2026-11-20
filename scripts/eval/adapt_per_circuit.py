@@ -65,7 +65,7 @@ def attempts_of(model, builder, problem: dict, circuit: dict, device, attempts: 
     record = record_of(problem, circuit)
     if stop:
         return sl.search(record, rich, list(problem["inputs"]), attempts)
-    vectors = ev.decoder_attempts(rich, list(problem["inputs"]), attempts)
+    vectors = ev.scripted_search_patterns(rich, list(problem["inputs"]), attempts)
     return [bool(r6._simulate(record, vector)[0]) for vector in vectors]
 
 

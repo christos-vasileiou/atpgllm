@@ -85,7 +85,7 @@ class RoleQueryFormer(nn.Module):
         )
         self.last: Dict[str, Tensor] = {}
 
-    # Read only by the R3 losses and the R4 vector decoder. Stage C passes the
+    # Read only by the R3 losses and the R4 scripted search. Stage C passes the
     # queries to Granite and never calls these, so it freezes them (with two
     # GPUs, DDP fails on trainable parameters that get no gradient).
     DECODER_HEADS = ("ptr_q", "ptr_k", "value_head")

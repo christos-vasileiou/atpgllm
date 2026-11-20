@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("compare_decoders", ROOT / "scripts" / "eval" / "compare_decoders.py")
+spec = importlib.util.spec_from_file_location("compare_search", ROOT / "scripts" / "eval" / "compare_search.py")
 cd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cd)
 
@@ -26,9 +26,9 @@ def main():
     netlist_of = cd.netlists_by_row(str(F / "rows" / "rows.jsonl"))
     out = {}
     for m in ORDER:
-        if not list((F / m).glob("decoder*.jsonl")):
+        if not list((F / m).glob("decoder*.jsonl")) + list((F / m).glob("search*.jsonl")):
             continue
-        rows = cd.load_decoder(str(F / m))
+        rows = cd.load_search(str(F / m))
         rep = {"problems": len(rows)}
         for kind in (None, "combinational", "sequential"):
             ids = {i for i, r in rows.items() if kind is None or r.get("kind") == kind}

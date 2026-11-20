@@ -23,10 +23,11 @@ decoded care inputs as text in the prompt).
     not trained with hints (the ports-only control), the extra condition
     ``hint`` adds the hint line to its prompt: the untrained hint check.
 ``graph_only`` (CPU or GPU)
-    The R4 decoders on the same rows, so the language models and the graph
-    alone are scored alike: ``graph_decoder`` (care and value heads of the R3
+    The R4 rule-based baselines on the same rows, so the language models and
+    the graph alone are scored alike: ``graph_decoder`` (the base pattern of
+    the scripted search, key kept for old outputs; care and value heads of the R3
     checkpoint), ``answer_key`` (the vote of the dataset's TetraMAX patterns)
-    and ``random`` (no input chosen). Inputs a decoder leaves free are x.
+    and ``random`` (no input chosen). Inputs a baseline leaves free are x.
 ``score`` (TetraMAX through ``FAULT_SIM_BACKEND``)
     Simulates every vector two ways. ``x kept``: x stays unknown, as the
     tool sees a model's call. ``x filled``: every x takes a coin flip that is
@@ -374,7 +375,7 @@ def run_generate(args) -> None:
 
 
 def run_graph_only(args) -> None:
-    """R4's decoders on the generation rows; free inputs are x."""
+    """R4's rule-based baselines on the generation rows; free inputs are x."""
     import torch
     from torch_geometric.data import Batch
 

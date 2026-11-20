@@ -128,7 +128,7 @@
     }
    ],
    "hint_text_for_granite": "a_amisha[0]=0 a_amisha[1]=0? b_amisha[0]=0? b_amisha[1]=0\n// observe at: aeqb_amisha",
-   "decoder_attempts": [
+   "scripted_search_attempts": [
     {
      "attempt": 1,
      "pattern": {
@@ -346,7 +346,7 @@
     }
    ],
    "hint_text_for_granite": "player_button[0]=0 player_button[1]=0? player_button[2]=0? player_button[3]=1? player_button[4]=1?\n// observe at: out[1] out[2]",
-   "decoder_attempts": [
+   "scripted_search_attempts": [
     {
      "attempt": 1,
      "pattern": {

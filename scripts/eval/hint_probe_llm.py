@@ -5,7 +5,7 @@ for example vLLM with gpt-oss-120b) gets the rows of ``hint_arms_eval``:
 the fault, the circuit and the graph model's rich hint, and may call the
 fault simulator up to ``--max-tool-calls`` times before it answers. The
 rows it writes have the layout of ``hint_arms_eval``'s rollouts, so the
-same report scores them next to the trained arms and the graph decoder.
+same report scores them next to the trained arms and the scripted search.
 
 Two views of the circuit:
 
@@ -130,9 +130,9 @@ def row_rich(path: Path, records) -> Dict[tuple, dict]:
 
 
 def plan_text(rich: Dict[str, Any], inputs: List[str], changes: int = 15) -> str:
-    """The graph decoder's first pattern and its ranked single changes, as
+    """The scripted search's base pattern and its ranked single changes, as
     the scripted retry of ``hint_arms_eval`` would try them."""
-    vectors = ev.decoder_attempts(rich, inputs, changes + 1)
+    vectors = ev.scripted_search_patterns(rich, inputs, changes + 1)
     first = {name: value for name, value in vectors[0].items() if value != "x"}
     steps = []
     for vector in vectors[1:]:
@@ -256,7 +256,7 @@ def main() -> None:
     parser.add_argument("--max-turn-tokens", type=int, default=8192)
     parser.add_argument("--max-circuit-chars", type=int, default=200_000)
     parser.add_argument("--plan", action="store_true",
-                        help="Also give the graph decoder's complete first pattern and its ranked "
+                        help="Also give the scripted search's complete base pattern and its ranked "
                              "single changes (what the scripted retry would try).")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int, default=0)

@@ -4,7 +4,7 @@ The graph model is trained on frequencies over all the detecting patterns of
 a fault (how often each input is set, and to what). The vector decoded from
 those averages is not always a pattern that detects: the vote of the
 dataset's own patterns detects 82.9% of the held-out rows, and the model's
-first attempt 73.1%. The scripted search (``hint_arms_eval.decoder_attempts``:
+first attempt 73.1%. The scripted search (``hint_arms_eval.scripted_search_patterns``:
 the first pattern, then one changed decision per attempt, least sure first)
 finds a detecting pattern for 92.9% within 16 attempts.
 
@@ -62,11 +62,11 @@ def wanted_problems(labels: Path, split: str, wanted: Dict[tuple, dict]) -> Iter
 
 def search(record: Dict[str, Any], rich: Dict[str, Any], inputs: List[str], attempts: int,
            simulate=None) -> Dict[str, Any]:
-    """Try the decoder's attempts in order until one detects.
+    """Try the scripted search's patterns in order until one detects.
     ``found`` is the index of the detecting attempt (0 is the first pattern),
     or -1. ``vector`` holds the inputs that pattern sets."""
     simulate = simulate or (lambda vector: r6._simulate(record, vector)[0])
-    vectors = ev.decoder_attempts(rich, inputs, attempts)
+    vectors = ev.scripted_search_patterns(rich, inputs, attempts)
     for index, vector in enumerate(vectors):
         if simulate(vector):
             return {"found": index, "tried": index + 1, "candidates": len(vectors),

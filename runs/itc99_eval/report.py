@@ -31,7 +31,8 @@ def bucket(cells):
 def load(run: Path):
     rows = [json.loads(l) for l in (run / "rows.jsonl").open()]
     out = []
-    for line in (run / "decoder.jsonl").open():
+    paths = sorted(run.glob("decoder*.jsonl")) + sorted(run.glob("search*.jsonl"))  # decoder: before 11-20
+    for line in (l for path in paths for l in path.open()):
         d = json.loads(line)
         r = rows[d["row"]]
         a = d.get("attempts") or []

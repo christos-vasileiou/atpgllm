@@ -35,14 +35,16 @@ def test_location_names_state_inputs(ev):
     assert ev.location(ROW) == "internal"
 
 
-def test_decoder_attempts_change_one_decision_each_least_sure_first(ev):
+def test_scripted_search_changes_one_decision_each_least_sure_first(ev):
     rich = {"inputs": {"a": [0.99, 0.98], "b": [0.9, 0.55], "c": [0.4, 0.1], "d": [0.25, 0.9]}}
-    vectors = ev.decoder_attempts(rich, ["a", "b", "c", "d", "e"], attempts=4)
-    assert vectors[0] == {"a": 1, "b": 1, "c": "x", "d": "x", "e": "x"}          # the plain hint
+    vectors = ev.scripted_search_patterns(rich, ["a", "b", "c", "d", "e"], attempts=4)
+    assert vectors[0] == {"a": 1, "b": 1, "c": "x", "d": "x", "e": "x"}          # the base pattern
     assert vectors[1] == {**vectors[0], "b": 0}      # the value nearest a coin flip is flipped first
     assert vectors[2] == {**vectors[0], "c": 0}      # then the likeliest input the hint left out
     assert vectors[3] == {**vectors[0], "d": 1}
-    assert len(ev.decoder_attempts(rich, ["a", "b", "c", "d", "e"], attempts=9)) == 5
+    assert len(ev.scripted_search_patterns(rich, ["a", "b", "c", "d", "e"], attempts=9)) == 5
+    assert ev.decoder_attempts is ev.scripted_search_patterns          # the name before 11-20 still works
+    assert ev.PASSES["decoder"] is ev.PASSES["search"]
 
 
 def test_report_scores_first_call_retries_and_final_answer(ev, tmp_path):
@@ -57,9 +59,9 @@ def test_report_scores_first_call_retries_and_final_answer(ev, tmp_path):
     (tmp_path / "rollout_plain.jsonl").write_text("".join(json.dumps(r) + "\n" for r in plain))
     (tmp_path / "rollout_rich.s0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rich[:2]))
     (tmp_path / "rollout_rich.s1.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rich[2:]))
-    decoder = [{"row": i, "circuit_id": 1, "kind": "combinational", "location": "internal", "difficulty": "easy",
+    search = [{"row": i, "circuit_id": 1, "kind": "combinational", "location": "internal", "difficulty": "easy",
                 "attempts": [i == 2, True, True], "answer_key": True} for i in range(3)]
-    (tmp_path / "decoder.jsonl").write_text("".join(json.dumps(r) + "\n" for r in decoder)
+    (tmp_path / "search.jsonl").write_text("".join(json.dumps(r) + "\n" for r in search)
                                             + json.dumps({"row": 3, "rejected": True}) + "\n")
     report = ev.build_report(tmp_path, calls=3)
     assert report["rows"] == 3
@@ -68,8 +70,8 @@ def test_report_scores_first_call_retries_and_final_answer(ev, tmp_path):
     assert table["plain"]["within_2"] == pytest.approx(2 / 3) and table["plain"]["within_3"] == pytest.approx(2 / 3)
     assert table["plain"]["final"] == pytest.approx(2 / 3) and table["plain"]["mean_calls"] == pytest.approx(2.0)
     assert table["rich"]["first"] == pytest.approx(2 / 3) and table["rich"]["within_2"] == 1.0
-    assert table["graph_decoder"]["first"] == pytest.approx(1 / 3) and table["graph_decoder"]["within_2"] == 1.0
-    assert table["graph_decoder"]["final"] is None and table["answer_key"]["first"] == 1.0
+    assert table["scripted_search"]["first"] == pytest.approx(1 / 3) and table["scripted_search"]["within_2"] == 1.0
+    assert table["scripted_search"]["final"] is None and table["answer_key"]["first"] == 1.0
     pair = report["paired"]["plain minus rich, first"]
     assert pair["difference"] == pytest.approx(-1 / 3) and pair["rows"] == 3
     assert "plain minus rich, final" in report["paired"]
@@ -166,3 +168,11 @@ def test_select_rows_all_problems_one_row_per_netlist_and_fault(ev):
     assert next(r for r in picked if r["fault"].strip() == "sa0 a" and "n1" in r["netlist"])["input_vector"] == "p1"
     # The default keeps the old sampling: per circuit group, by fault name.
     assert len(ev.select_rows(rows, per_circuit=3, rng=random.Random(0))) == 2
+
+
+def test_report_reads_search_results_written_before_the_rename(ev, tmp_path):
+    rows = [{"row": i, "circuit_id": 1, "kind": "combinational", "location": "internal", "difficulty": "easy",
+             "attempts": [i == 0], "answer_key": True} for i in range(2)]
+    (tmp_path / "decoder.s0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    table = ev.build_report(tmp_path, calls=1)["tables"]["all"]
+    assert table["scripted_search"]["first"] == pytest.approx(0.5)

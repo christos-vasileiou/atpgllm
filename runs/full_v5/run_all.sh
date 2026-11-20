@@ -1,5 +1,5 @@
 #!/bin/bash
-# The graph decoder (16 attempts, fast simulator) on every (netlist, fault) problem of the held-out
+# The scripted search (16 attempts, fast simulator; called the decoder before 11-20) on every (netlist, fault) problem of the held-out
 # v5 validation split: 34,266 problems on 295 netlists (user request 11-20). Rows from
 #   hint_arms_eval.py rows --dataset ../data/freeset/v5_rows --all-problems --out runs/full_v5/rows
 # Each model reuses the hints its own eval chain wrote for all validation problems.
@@ -34,6 +34,6 @@ for m in $MODELS; do
     for s in $(seq 0 $((SHARDS - 1))); do echo "$m $s ${H[$m]}" >> $jobs; done
 done
 xargs -P ${PARALLEL:-24} -L 1 bash $F/one_shard.sh $SHARDS < $jobs
-echo "[full_v5] decoders done $(date -Is)"
-for m in $MODELS; do echo "$m $(cat $F/$m/decoder.s*.jsonl | wc -l) rows, $(grep -c '"rejected": true' $F/$m/decoder.s*.jsonl | awk -F: '{s+=$2} END {print s}') rejected"; done
+echo "[full_v5] searches done $(date -Is)"
+for m in $MODELS; do echo "$m $(cat $F/$m/{decoder,search}.s*.jsonl | wc -l) rows, $(grep -c '"rejected": true' $F/$m/{decoder,search}.s*.jsonl | awk -F: '{s+=$2} END {print s}') rejected"; done
 chgrp -R trela $F 2>/dev/null

@@ -48,7 +48,7 @@ def test_circuit_text_has_the_hint_in_both_views(probe):
     assert probe.circuit_text(record, {}, "ports") is None
 
 
-def test_plan_gives_the_decoder_pattern_and_its_ranked_changes(probe):
+def test_plan_gives_the_scripted_search_pattern_and_its_ranked_changes(probe):
     # care and one probabilities: a is set to 1 for sure, b to 0 with doubt, c is left out but likely.
     rich = {"inputs": {"a": [0.99, 0.98], "b": [0.9, 0.45], "c": [0.4, 0.9], "d": [0.05, 0.5]}}
     text = probe.plan_text(rich, ["a", "b", "c", "d"], changes=3)
