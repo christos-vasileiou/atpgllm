@@ -1,0 +1,27 @@
+{
+ "_comment": "v5r2 schedule (user goal 2026-11-24, second launch): the v5r warm-up SFT with retry rows from step 1 -> RFT rounds -> GDPO, now with the protocol prompt (ATPG_PROMPT=v2: system prompt that defines detection, three-valued vectors with don't cares as left-out nets, reading the answer, calling again after a miss, the 8-call budget, the re-simulated answer and NOT_DETECTED; the documented tool schema; tool calls state care bits only), a 65,536 token window, the staged_v2 reward (claim and reading objectives) and token-level GDPO with the top 20% entropy tokens. One juno h200 node (2x H200), chained 2-day jobs. Warm-up: 100 steps of 1,024 conversations from base Granite, half of each step retry rows. W&B project atpg-v5-retry, group v5r2_schedule.",
+ "run_dir": "runs/v5r2_schedule",
+ "gpus": [
+  0,
+  1
+ ],
+ "env": {
+  "SFT_GROUNDED_TEXT": "1",
+  "SFT_READ_OUTPUTS": "1",
+  "SFT_PLAN_THINK": "1",
+  "ATPG_PROMPT": "v2",
+  "WANDB_RUN_GROUP": "v5r2_schedule"
+ },
+ "wandb_project": "atpg-v5-retry",
+ "warmup": {
+  "conf": "scripts/train/configs/sft_granite_4.2_8b_v5r_warmup_juno_h200.conf",
+  "output_dir": "runs/v5r2_schedule/warmup_sft",
+  "max_steps": 100
+ },
+ "phases": [
+  {
+   "name": "phase_1",
+   "plan": "scripts/rft/configs/rft_v5r_phase1_juno_h200.json"
+  }
+ ]
+}

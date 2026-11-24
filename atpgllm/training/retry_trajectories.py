@@ -31,6 +31,7 @@ from atpgllm.training.tool_feedback import (
     read_snapshot,
     repair_sentence,
     undetected_sentence,
+    with_outputs,
 )
 
 TOOL_NAME = "fault_simulation_tool"
@@ -50,21 +51,41 @@ STOCK_LEAD_RE = re.compile(
 
 # A "net: value" or "net=value" assignment inside reasoning text.
 _ASSIGNMENT = re.compile(r"[\w\\\[\]/.$:-]+?\s*[:=]\s*[01xX]\b")
+# The value the plan needs on the fault site or a net of its path ("satisfy n2 = 0")
+# is the same for every detecting vector, so that one assignment stays.
+_OBJECTIVE = re.compile(r"\bsatisfy\s+\S+\s*=\s*[01xX]\b")
+# Wide vectors are written compactly (conversation.compact_binary_assignment_dict):
+# "in1[0..31] ones={2..3, 26}" and "a[0..7] bits_lsb0=01111111".
+_COMPACT_VECTOR = re.compile(r"\b(?:ones|zeros)\s*=\s*\{|\bbits_lsb0\s*=")
+_THINK_OPEN = "<think>"
+
+
+def _carries_values(line: str) -> bool:
+    if _COMPACT_VECTOR.search(line) or "expected output" in line.lower():
+        return True
+    return _ASSIGNMENT.search(_OBJECTIVE.sub("", line)) is not None
 
 
 def strip_assignment_lines(content: str) -> str:
-    """The thinking block without the lines that list input or output values.
+    """The thinking block without the lines that state input or output values.
 
     A synthetic retry example starts from a dataset row whose reasoning spells
     out the detecting vector, while its first call uses a perturbed one. Kept as
     context, those lines would let the next call copy the answer instead of
-    reading the simulator's table, so only the structural plan (net and gate
-    names) stays. Text after the thinking block is unchanged.
+    reading the simulator's table, and a plan whose vector disagrees with its
+    call would mark the call as a failure before the table is read. So only the
+    structural plan (net and gate names, and the value the fault site needs)
+    stays, in every row that uses this filter. A line goes when it holds a
+    plain assignment, a compact vector or an expected output. The thinking
+    opener stays when the first line goes, and text after the thinking block is
+    unchanged.
     """
     head, sep, tail = content.partition("</think>")
-    kept = [line for line in head.split("\n")
-            if len(_ASSIGNMENT.findall(line)) < 2 and "Expected output" not in line]
-    return "\n".join(kept) + sep + tail
+    opener = ""
+    if head.startswith(_THINK_OPEN):
+        opener, head = _THINK_OPEN, head[len(_THINK_OPEN):]
+    kept = [line for line in head.split("\n") if not _carries_values(line)]
+    return opener + "\n".join(kept) + sep + tail
 
 
 def _care(value: Any) -> bool:
@@ -87,7 +108,13 @@ def answer_text(vector: Dict[str, Any], good: Dict[str, Any], output_nets: Seque
 
 def call_message(think: str, vector: Dict[str, Any], output_vector: Dict[str, Any],
                  fault: str, doc_id: str, post: str = "") -> Dict[str, Any]:
-    """An assistant tool call in the SFT layout (vectors as JSON text, no call id)."""
+    """An assistant tool call in the SFT layout (vectors as JSON text, no call id).
+
+    Under ``ATPG_PROMPT=v2`` a net left out of a call is x, so the call states its care bits only.
+    """
+    from atpgllm.training.prompt_protocol import care_only, prompt_version
+    if prompt_version() == 2:
+        vector, output_vector = care_only(vector), care_only(output_vector)
     arguments = {
         "input_vector": json.dumps(vector, ensure_ascii=False),
         "output_vector": json.dumps(output_vector, ensure_ascii=False),
@@ -129,9 +156,14 @@ def unblocked_sides(blockers: Sequence[Tuple[str, str, str, Optional[str]]],
     return changed
 
 
-def retry_think(reading: SimulationReading, blockers, changes, next_snapshot: str) -> str:
-    """Reasoning for the call after an undetected answer."""
-    parts = [undetected_sentence(reading)]
+def retry_think(reading: SimulationReading, blockers, changes, next_snapshot: str,
+                snapshot: Optional[str] = None, output_nets: Sequence[str] = ()) -> str:
+    """Reasoning for the call after an undetected answer.
+
+    ``snapshot`` is the undetected answer itself: with ``SFT_READ_OUTPUTS`` the
+    reading lists its output pairs before the verdict.
+    """
+    parts = [with_outputs(undetected_sentence(reading), snapshot, output_nets)]
     if reading.activated and blockers:
         parts.append(blocked_detail(blockers))
     unblocked = (unblocked_sides(blockers, next_snapshot, [net for net, _ in changes])
@@ -145,8 +177,8 @@ def final_message(reading: SimulationReading, vector: Dict[str, Any], snapshot: 
     good = json.loads(snapshot)["Good Machine"]
     return {
         "role": "assistant",
-        "content": ("<think>\n" + detected_sentence(reading) + "\n</think>\n\n"
-                    + answer_text(vector, good, output_nets, fault)),
+        "content": ("<think>\n" + with_outputs(detected_sentence(reading), snapshot, output_nets)
+                    + "\n</think>\n\n" + answer_text(vector, good, output_nets, fault)),
     }
 
 
@@ -180,8 +212,11 @@ def retry_example_from_context(prompt_messages: List[Dict[str, Any]],
     for call, snapshot in context:
         messages += [deepcopy(call), tool_message(snapshot)]
     train = [False] * len(context)
+    previous = context[-1][1] if context else None
     for step in steps:
-        think = retry_think(step["prev_reading"], step["prev_blockers"], step["changes"], step["snapshot"])
+        think = retry_think(step["prev_reading"], step["prev_blockers"], step["changes"], step["snapshot"],
+                            snapshot=previous, output_nets=output_nets)
+        previous = step["snapshot"]
         messages.append(call_message(think, step["vector"], outputs_of(step["snapshot"], output_nets),
                                      fault, doc_id))
         messages.append(tool_message(step["snapshot"]))
@@ -198,10 +233,13 @@ def retry_example_from_context(prompt_messages: List[Dict[str, Any]],
 def sft_first_call(slot_message: Dict[str, Any]) -> Dict[str, Any]:
     """A slot's assistant call in the SFT layout, as build_sft writes it."""
     entry = {"role": "assistant", "content": slot_message.get("content") or ""}
+    from atpgllm.training.prompt_protocol import care_only, prompt_version
     calls = []
     for call in slot_message.get("tool_calls") or []:
         arguments = deepcopy(call["function"]["arguments"])
         for key in ("input_vector", "output_vector"):
+            if prompt_version() == 2 and key in arguments:
+                arguments[key] = care_only(arguments[key])
             if isinstance(arguments.get(key), dict):
                 arguments[key] = json.dumps(arguments[key], ensure_ascii=False)
         calls.append({"type": "function", "function": {"name": call["function"]["name"],
@@ -226,7 +264,7 @@ def ground_example(example: Dict[str, Any], fault: str,
     reading = read_snapshot(tools[-1]["content"], fault, output_nets)
     if not reading.detected:
         return None
-    lead = detected_sentence(reading)
+    lead = with_outputs(detected_sentence(reading), tools[-1]["content"], output_nets)
     for message in messages:
         if message["role"] != "assistant":
             continue

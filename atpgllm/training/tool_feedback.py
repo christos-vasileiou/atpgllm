@@ -22,6 +22,7 @@ full simulation, so they do not depend on the view.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -83,6 +84,104 @@ def _bit(value: Any) -> Optional[str]:
     """``"0"`` or ``"1"`` for a known value, None for x or a missing net."""
     text = str(value).strip()
     return text if text in ("0", "1") else None
+
+
+def _flag(name: str) -> bool:
+    import os
+
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def read_outputs_enabled() -> bool:
+    """``SFT_READ_OUTPUTS``: a reading lists every primary output's Good/Bad values first.
+
+    The retry SFT of 2026-11-23 left the detect-or-miss choice to one token
+    after the tool answer, and the model never learned to make it from the
+    answer (teacher-forced AUC 0.63, juno 530313). Copying each output's two
+    values first turns the verdict into a local comparison of what was just
+    written.
+    """
+    return _flag("SFT_READ_OUTPUTS")
+
+
+def output_pairs(snapshot: str | Mapping[str, Any], output_nets: Sequence[str]) -> str:
+    """``Primary outputs, Good/Bad: y[0] 0/0, y[1] 1/0.`` in the given output order (x unknown)."""
+    good, bad = _machines(snapshot)
+
+    def shown(value: Any) -> str:
+        bit = _bit(value)
+        return bit if bit is not None else "x"
+
+    pairs = [f"{net} {shown(good.get(net))}/{shown(bad.get(net))}" for net in output_nets]
+    return "Primary outputs, Good/Bad: " + ", ".join(pairs) + "."
+
+
+# What a reading turn says about the tool answer it follows. MISS is checked first,
+# because a repair plan after a miss may name the detection it is aiming for.
+READ_DETECTED_RE = re.compile(r"has been sensitized|differ at \d+ primary output|The pattern detects|is detected",
+                              re.IGNORECASE)
+READ_MISS_RE = re.compile(r"agree on every primary output|No primary output has a 0|does not detect|do not differ|"
+                          r"are identical|has no effect|is not detected", re.IGNORECASE)
+_PAIRS_RE = re.compile(r"Primary outputs, Good/Bad: (.*?)\.(?=\s|$)")
+
+
+def _reading_head(text: str) -> str:
+    """The part of a turn that reads the last answer: before the answer fields and any call."""
+    return (text or "").split("To sum up", 1)[0].split("<tool_call>", 1)[0]
+
+
+def reading_verdict(text: str) -> Optional[str]:
+    """``"miss"``, ``"detected"`` or None (no verdict) for the turn after a tool answer."""
+    head = _reading_head(text)
+    if READ_MISS_RE.search(head):
+        return "miss"
+    return "detected" if READ_DETECTED_RE.search(head) else None
+
+
+def reading_pairs(text: str) -> Optional[List[Tuple[str, str, str]]]:
+    """The ``(net, good, bad)`` pairs a reading lists (``y 1/0``), None when it lists none."""
+    match = _PAIRS_RE.search(_reading_head(text))
+    if match is None:
+        return None
+    pairs = []
+    for item in match.group(1).split(", "):
+        name, _, values = item.strip().rpartition(" ")
+        good, sep, bad = values.partition("/")
+        if not name or not sep:
+            return None
+        pairs.append((name, good.strip().lower(), bad.strip().lower()))
+    return pairs
+
+
+def reading_correct(text: str, good: Mapping[str, Any], bad: Mapping[str, Any],
+                    detected: bool) -> Optional[bool]:
+    """Whether a reading matches the answer it reads: its verdict and every pair it lists.
+
+    None when the turn gives no verdict.
+    """
+    verdict = reading_verdict(text)
+    if verdict is None:
+        return None
+    if (verdict == "detected") != bool(detected):
+        return False
+
+    def shown(value: Any) -> str:
+        return _bit(value) or "x"
+
+    for net, g, b in reading_pairs(text) or []:
+        if net not in good or shown(good.get(net)) != g or shown(bad.get(net)) != b:
+            return False
+    return True
+
+
+def with_outputs(sentence: str, snapshot: str | Mapping[str, Any] | None,
+                 output_nets: Sequence[str], enabled: Optional[bool] = None) -> str:
+    """``sentence`` after the output pairs when ``SFT_READ_OUTPUTS`` is on, else unchanged."""
+    if enabled is None:
+        enabled = read_outputs_enabled()
+    if not enabled or snapshot is None or not output_nets:
+        return sentence
+    return output_pairs(snapshot, output_nets) + " " + sentence
 
 
 def parse_fault(fault: str) -> Tuple[int, str]:

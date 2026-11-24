@@ -172,6 +172,7 @@ def test_resume_provenance_checked_before_training_and_service_cleaned_up(launch
         directory.mkdir(exist_ok=True)
         (directory / '__init__.py').write_text('')
     shutil.copy(ROOT / 'atpgllm/training/simulator_provenance.py', training)
+    shutil.copy(ROOT / 'atpgllm/training/prompt_protocol.py', training)
     (training / '_paths.py').write_text(
         f'import sys\ndef ensure_data_preprocessing_on_path(): sys.path.insert(0, {str(launcher.backend)!r})\n')
     (launcher.repo / 'transformers.py').write_text('class TrainerCallback: pass\n')

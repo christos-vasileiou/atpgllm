@@ -42,17 +42,33 @@ STAGED_OBJECTIVE_KEYS = (
 )
 STAGED_OBJECTIVE_WEIGHTS = (1.0, 0.25, 0.25, 0.15, 0.20, 0.05, 0.10)
 
+# Contract ``atpg-rewards-staged-v2`` (``TMAX_REWARD_PROFILE=staged_v2``, user 2026-11-24):
+# the staged objectives plus two that score what the model says, not only what it finds.
+# ``claim`` scores the final statement: a true detection claim +1, a false one -1, an
+# honest stop (NOT_DETECTED when no executed call detected) +0.25, a stop that calls a
+# detected fault undetected -0.5, no final statement (cut at the call or token limit) 0.
+# ``reading`` is the mean over the tool answers of +1 when the turn after it reads the
+# answer right (verdict, and every Good/Bad pair it lists), -1 when it reads it wrong,
+# and 0 when it gives no verdict. An honest stop also counts as a complete final turn
+# for ``format``, so stating a miss no longer costs format against a false claim.
+STAGED_V2_OBJECTIVE_KEYS = STAGED_OBJECTIVE_KEYS + ("claim", "reading")
+STAGED_V2_OBJECTIVE_WEIGHTS = STAGED_OBJECTIVE_WEIGHTS + (0.5, 0.3)
+CLAIM_TRUE, CLAIM_FALSE, CLAIM_HONEST_STOP, CLAIM_WRONG_STOP, CLAIM_NONE = 1.0, -1.0, 0.25, -0.5, 0.0
+_STAGED_PROFILES = ('staged', 'staged_v2')
+
 
 def reward_profile():
     """The active reward profile name."""
     profile = os.environ.get('TMAX_REWARD_PROFILE')
-    if profile == 'staged':
+    if profile in _STAGED_PROFILES:
         return profile
     return (profile or 'po') if using_native_simulator() else 'full'
 
 
 def active_reward_objectives():
     """A fixed per-run profile; unavailable internals are not negative rewards."""
+    if reward_profile() == 'staged_v2':
+        return STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS
     if reward_profile() == 'staged':
         return STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS
     if not using_native_simulator():
@@ -68,8 +84,10 @@ def active_reward_objectives():
 
 def train_scalar_from_reward_components(components: Dict[str, float]) -> float:
     """Weighted scalar fallback for callers that cannot consume GDPO objectives."""
+    profile = reward_profile()
     objective_weights = dict(
-        zip(*((STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS) if reward_profile() == 'staged'
+        zip(*((STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS) if profile == 'staged_v2'
+              else (STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS) if profile == 'staged'
               else (ATPG_GDPO_OBJECTIVE_KEYS, ATPG_GDPO_OBJECTIVE_WEIGHTS)))
     )
     total = 0.0
@@ -444,6 +462,32 @@ def _fault_claims(text: Optional[str]) -> List[Tuple[str, str]]:
     return list(dict.fromkeys(_CLAIM_RE.findall(text or "")))
 
 
+_NOT_DETECTED_RE = re.compile(r'NOT_DETECTED\s*:\s*"([^"]*)"')
+
+
+def _states_not_detected(final_turn: str, fault: str, net: str) -> bool:
+    """The final turn reports the target as not detected (``NOT_DETECTED: "sa0 n2"``)."""
+    return any(_mentions_target_fault(field, fault, net) >= 0.99
+               for field in _NOT_DETECTED_RE.findall(final_turn or ""))
+
+
+def _reading_scores(trajectory: "Trajectory", shown: List[Optional[Dict[str, Any]]]) -> List[float]:
+    """+1, -1 or 0 for each tool answer the model read (the turn after it), in call order.
+
+    Answers the tool did not simulate, and answers no turn followed (the completion was
+    cut), are not scored.
+    """
+    from atpgllm.training.tool_feedback import reading_correct
+    scores = []
+    for k, outcome in enumerate(shown):
+        if outcome is None or k + 1 >= len(trajectory.turns):
+            continue
+        verdict = reading_correct(trajectory.turns[k + 1], outcome["good"], outcome["bad"],
+                                  outcome["detected"])
+        scores.append(0.0 if verdict is None else 1.0 if verdict else -1.0)
+    return scores
+
+
 def _claims_validity(claims: List[Tuple[str, str]], fault: str, net: str,
                      outcome: Dict[str, Any]) -> float:
     """Share of the listed faults the answer's own simulation supports.
@@ -553,7 +597,11 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
         raise ValueError("expected_output_fn and detected_faults_fn must be provided")
 
     lib_gate_funcs = kwargs.get("lib_gate_funcs", None)
-    staged = reward_profile() == 'staged'
+    staged = reward_profile() in _STAGED_PROFILES
+    staged_v2 = reward_profile() == 'staged_v2'
+    from atpgllm.training.prompt_protocol import fill_dont_cares, prompt_version
+    # Under prompt v2 a net left out of a call is x, as the tool reads it.
+    fill_calls = prompt_version() == 2
 
     if using_native_simulator():
         from fault_sim import resolve_fault_sim_runner
@@ -623,6 +671,17 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 "claims_count_logonly": 0.0,
                 "claims_valid_logonly": 0.0,
             })
+        if staged_v2:
+            out.update({
+                "claim": 0.0,
+                "reading": 0.0,
+                "honest_stop_logonly": 0.0,
+                "false_claim_logonly": 0.0,
+                "readings_logonly": 0.0,
+                "readings_correct_logonly": 0.0,
+                "readings_wrong_logonly": 0.0,
+                "readings_missing_logonly": 0.0,
+            })
 
         dataset_fault = None
         if isinstance(dataset_faults, str):
@@ -688,6 +747,8 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
             return simulated[identity]
 
         def run_simulation(vector: Any) -> Optional[Dict[str, Any]]:
+            if fill_calls and canonical_inputs:
+                vector = fill_dont_cares(vector, canonical_inputs)
             try:
                 frame, sim_rewards = fault_sim_runner(
                     vector,
@@ -905,7 +966,7 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                     try:
                         answer_outcome = simulate(answer_inputs)
                     except _SimulatorFailure:
-                        for objective in STAGED_OBJECTIVE_KEYS:
+                        for objective in (STAGED_V2_OBJECTIVE_KEYS if staged_v2 else STAGED_OBJECTIVE_KEYS):
                             out[objective] = 0.0
                         out["simulator_error_logonly"] = 1.0
                         rewards.append(out)
@@ -915,6 +976,9 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
             claims = _fault_claims(pred_faults)
             claim_validity = (_claims_validity(claims, fault, net, answer_outcome)
                               if answer_detects else 0.0)
+            target_claimed = (fault, net) in claims
+            honest_stop = (staged_v2 and final_turn is not None and not pending and not target_claimed
+                           and _states_not_detected(final_turn, fault, net))
 
             fidelity = 0.0
             if answer_detects:
@@ -932,6 +996,9 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 structure.append(isinstance(arguments, dict) and set(arguments) == _TOOL_ARGUMENTS)
             if final_turn is None:
                 structure += [False] * _STAGED_FINAL_CHECKS
+            elif honest_stop:
+                # NOT_DETECTED in place of the three fields is a complete final turn.
+                structure += [True, _thinking_closed(final_turn, opened), True, True, True, True]
             else:
                 structure += [
                     not pending,
@@ -939,8 +1006,27 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                     bool(pred_input),
                     bool(pred_output),
                     bool(pred_faults),
-                    (fault, net) in claims,
+                    target_claimed,
                 ]
+
+            if staged_v2:
+                if final_turn is None or pending:
+                    claim = CLAIM_NONE
+                elif target_claimed:
+                    claim = CLAIM_TRUE if answer_detects else CLAIM_FALSE
+                elif honest_stop:
+                    claim = CLAIM_WRONG_STOP if shown_detected else CLAIM_HONEST_STOP
+                else:
+                    claim = CLAIM_NONE
+                readings = _reading_scores(trajectory, shown)
+                out["claim"] = claim
+                out["reading"] = sum(readings) / len(readings) if readings else 0.0
+                out["honest_stop_logonly"] = float(honest_stop)
+                out["false_claim_logonly"] = float(claim == CLAIM_FALSE)
+                out["readings_logonly"] = float(len(readings))
+                out["readings_correct_logonly"] = float(sum(r > 0 for r in readings))
+                out["readings_wrong_logonly"] = float(sum(r < 0 for r in readings))
+                out["readings_missing_logonly"] = float(sum(r == 0 for r in readings))
 
             graph = signal_graph(netlist, lib_gate_funcs)
             if graph is None:
@@ -1014,7 +1100,7 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
     active, _ = active_reward_objectives()
     if using_native_simulator() or staged:
         for row in rewards:
-            for objective in dict.fromkeys(ATPG_GDPO_OBJECTIVE_KEYS + STAGED_OBJECTIVE_KEYS):
+            for objective in dict.fromkeys(ATPG_GDPO_OBJECTIVE_KEYS + STAGED_V2_OBJECTIVE_KEYS):
                 if objective not in active:
                     row.pop(objective, None)
             row.setdefault('known_po_fraction_logonly', 0.0)

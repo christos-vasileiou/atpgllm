@@ -17,10 +17,20 @@ def runtime_provenance():
     # The staged profile (propagation and controlling stages, answer-verified detection)
     # is its own contract; a v4 checkpoint cannot resume under it, nor the reverse.
     staged = 'propagation' in keys
+    # staged_v2 adds the claim and reading objectives: again its own contract.
+    staged_v2 = staged and 'claim' in keys
+    contract = ('atpg-rewards-staged-v2' if staged_v2 else 'atpg-rewards-staged' if staged
+                else 'atpg-rewards-v4')
     result = {'backend': 'tetramax' if native else 'fast',
-              'reward_contract': 'atpg-rewards-staged' if staged else 'atpg-rewards-v4',
+              'reward_contract': contract,
               'objectives': list(keys), 'weights': list(weights),
-              'profile': 'staged' if staged else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full'}
+              'profile': ('staged_v2' if staged_v2 else 'staged') if staged
+              else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full'}
+    from atpgllm.training.prompt_protocol import prompt_version
+    # The prompt and the tool's x rule change what a checkpoint was trained to read. Version 1
+    # is left out, so the provenance of earlier checkpoints still matches.
+    if prompt_version() != 1:
+        result['prompt_version'] = prompt_version()
     if native:
         from tetramax_backend import configuration, _identity, VERSION
         if os.environ.get('TMAX_SERVER_FILE') or os.environ.get('TMAX_SERVER_URL'):
