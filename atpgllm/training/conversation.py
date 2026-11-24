@@ -292,6 +292,9 @@ class ConversationExample:
 
         system_content = system_content.format(**record)
         user_content = user_content.format(**record)
+        # ATPG_PROMPT=v2: the protocol prompt replaces the dataset's one-line system message.
+        from atpgllm.training.prompt_protocol import system_prompt
+        system_content = system_prompt(system_content)
 
         return {
             "system_content": system_content,
@@ -405,6 +408,11 @@ class ConversationExample:
                 )
                 arguments['input_vector'] = input_vector_dict
                 arguments['output_vector'] = expected_output_dict
+                from atpgllm.training.prompt_protocol import care_only, prompt_version
+                if prompt_version() == 2:
+                    # A net left out of a v2 call is x, so the call states its care bits only.
+                    arguments['input_vector'] = care_only(input_vector_dict)
+                    arguments['output_vector'] = care_only(expected_output_dict)
                 arguments['fault'] = fault
                 arguments['doc_id'] = record.get('netlist', 'netlist is unknown').get('doc_id', 'netlist is unknown')
 

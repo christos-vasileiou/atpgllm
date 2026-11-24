@@ -32,10 +32,37 @@ def fault_simulation_tool(input_vector: str | Dict[str, int], output_vector: str
     pass
 
 
-# Get JSON schema for the model to learn the tool calling format (e.g. <tool_call>{"name": "fault_simulation_tool", "arguments": {}})</tool_call>)
-# NOTE: Trick here is that the model will learn the tool calling format, but the tool handler will actually execute the tool. 
-# Trick model. No need to generate netlist as input argument.
-FAULT_SIMULATION_TOOL = get_json_schema(fault_simulation_tool)
+# The schema the model sees is generated from the placeholder above by
+# transformers.get_json_schema: its name, the "Args:" lines of its docstring and
+# its type hints, nothing else. The rules the simulator applies live in
+# fault_simulation_tool_handler and data_preprocessing/tetramax_backend.make_request
+# (an exact set of nets, x allowed, output_vector validated but never simulated),
+# so version 1 told the model none of them. Version 2 states them in the docstring.
+def _fault_simulation_tool_v2(input_vector: str | Dict[str, str], output_vector: str | Dict[str, str],
+                              fault: str, doc_id: str) -> str:
+    """
+    Simulate one test vector on the circuit without the fault (Good Machine) and with it (Bad Machine). Values are three-valued: 1 (logic one), 0 (logic zero) and x (don't care, unknown). You write only 1 or 0, and every net you leave out of a vector is x. The fault is detected when at least one primary output is 0 in one machine and 1 in the other. An x does not count.
+
+    Args:
+        input_vector: The value, 1 or 0, of every primary input (and scan cell) the test needs, as {"net": value}. An input you leave out is x, which can block the fault effect, so leave out only inputs whose value must not matter.
+        output_vector: The Good Machine value, 1 or 0, you expect at each primary output for this input vector, as {"net": value}. An output you leave out is x. It records your prediction only. It is not simulated and does not decide detection.
+        fault: The target fault exactly as the task names it, for example "sa0 n27".
+        doc_id: The doc_id given with the netlist in the task (a 16-character id).
+
+    Returns:
+        JSON with "Good Machine" and "Bad Machine", the value (1, 0 or x) of every net in each machine for your input vector.
+    """
+    pass
+
+
+FAULT_SIMULATION_TOOL_V1 = get_json_schema(fault_simulation_tool)
+FAULT_SIMULATION_TOOL_V2 = get_json_schema(_fault_simulation_tool_v2)
+FAULT_SIMULATION_TOOL_V2["function"]["name"] = FAULT_SIMULATION_TOOL_V1["function"]["name"]
+
+from atpgllm.training.prompt_protocol import fill_dont_cares, prompt_version  # noqa: E402
+
+# One schema per process (ATPG_PROMPT), so SFT rows, sampling and GDPO prompts agree.
+FAULT_SIMULATION_TOOL = FAULT_SIMULATION_TOOL_V2 if prompt_version() == 2 else FAULT_SIMULATION_TOOL_V1
 TOOLS = [FAULT_SIMULATION_TOOL]
 
 
@@ -64,17 +91,26 @@ async def fault_simulation_tool_handler(input_vector, output_vector, fault, doc_
     _require_bit_mapping("input_vector", input_vector)
     _require_bit_mapping("output_vector", output_vector)
     cancelled = cancel if cancel is not None else threading.Event()
+    def filled(model):
+        """Under prompt v2 a net left out of a call is x (don't care)."""
+        if prompt_version() != 2:
+            return input_vector, output_vector
+        return (fill_dont_cares(input_vector, list(getattr(model, 'input_nets', None) or [])),
+                fill_dont_cares(output_vector, list(getattr(model, 'output_nets', None) or [])))
+
     def execute():
         runner = resolve_fault_sim_runner()
         if runner.__name__ == 'tetramax_fault_sim':
             model = prepare_netlist(netlist)
-            snapshot = runner(input_vector, output_vector, fault, model, cancel=cancelled)
+            inputs, outputs = filled(model)
+            snapshot = runner(inputs, outputs, fault, model, cancel=cancelled)
         else:
             from atpgllm.training.reward_function_factory import RewardFunctionFactory as RF
             with resolve_sim_config_path().open(encoding='utf-8') as f:
                 gates = json.load(f)
             model = prepare_netlist(netlist, gates, RF.DECL_RE, RF.NAME_RE)
-            snapshot = runner(input_vector, output_vector, fault, model, gates, module_name=doc_id)
+            inputs, outputs = filled(model)
+            snapshot = runner(inputs, outputs, fault, model, gates, module_name=doc_id)
         if 'error' in snapshot.columns:
             # The simulator rejected the request (malformed vector, unknown net):
             # a model error, labelled like every other rejected call.

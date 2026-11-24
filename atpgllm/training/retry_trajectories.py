@@ -108,7 +108,13 @@ def answer_text(vector: Dict[str, Any], good: Dict[str, Any], output_nets: Seque
 
 def call_message(think: str, vector: Dict[str, Any], output_vector: Dict[str, Any],
                  fault: str, doc_id: str, post: str = "") -> Dict[str, Any]:
-    """An assistant tool call in the SFT layout (vectors as JSON text, no call id)."""
+    """An assistant tool call in the SFT layout (vectors as JSON text, no call id).
+
+    Under ``ATPG_PROMPT=v2`` a net left out of a call is x, so the call states its care bits only.
+    """
+    from atpgllm.training.prompt_protocol import care_only, prompt_version
+    if prompt_version() == 2:
+        vector, output_vector = care_only(vector), care_only(output_vector)
     arguments = {
         "input_vector": json.dumps(vector, ensure_ascii=False),
         "output_vector": json.dumps(output_vector, ensure_ascii=False),
@@ -227,10 +233,13 @@ def retry_example_from_context(prompt_messages: List[Dict[str, Any]],
 def sft_first_call(slot_message: Dict[str, Any]) -> Dict[str, Any]:
     """A slot's assistant call in the SFT layout, as build_sft writes it."""
     entry = {"role": "assistant", "content": slot_message.get("content") or ""}
+    from atpgllm.training.prompt_protocol import care_only, prompt_version
     calls = []
     for call in slot_message.get("tool_calls") or []:
         arguments = deepcopy(call["function"]["arguments"])
         for key in ("input_vector", "output_vector"):
+            if prompt_version() == 2 and key in arguments:
+                arguments[key] = care_only(arguments[key])
             if isinstance(arguments.get(key), dict):
                 arguments[key] = json.dumps(arguments[key], ensure_ascii=False)
         calls.append({"type": "function", "function": {"name": call["function"]["name"],

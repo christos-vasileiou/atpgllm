@@ -643,6 +643,31 @@ def train_with_sft(
     trainer.save_model(output_dir)
 
 
+def grpo_algorithm_settings(environ=None) -> dict:
+    """GRPO loss settings from the environment (defaults chosen 2026-11-24).
+
+    IMPORTANCE_SAMPLING_LEVEL token or sequence (default token), TOP_ENTROPY_QUANTILE in
+    (0, 1] (default 0.2, 1 turns the mask off), NUM_ITERATIONS optimizer steps per
+    generation batch (default 1), EPSILON and EPSILON_HIGH the clip range (defaults 0.2 and
+    the same as EPSILON; DAPO's raised upper bound is 0.28).
+    """
+    env = os.environ if environ is None else environ
+    level = env.get("IMPORTANCE_SAMPLING_LEVEL", "token").strip().lower()
+    if level not in ("token", "sequence"):
+        raise ValueError(f"IMPORTANCE_SAMPLING_LEVEL must be token or sequence, not {level!r}")
+    quantile = float(env.get("TOP_ENTROPY_QUANTILE", "0.2"))
+    if not 0.0 < quantile <= 1.0:
+        raise ValueError("TOP_ENTROPY_QUANTILE must be in (0, 1]")
+    iterations = int(env.get("NUM_ITERATIONS", "1"))
+    if iterations < 1:
+        raise ValueError("NUM_ITERATIONS must be at least 1")
+    epsilon = float(env.get("EPSILON", "0.2"))
+    high = env.get("EPSILON_HIGH", "").strip()
+    return {"importance_sampling_level": level, "top_entropy_quantile": quantile,
+            "num_iterations": iterations, "epsilon": epsilon,
+            "epsilon_high": float(high) if high else None}
+
+
 def _rolling_grpo_buffer(dataset_path, tokenizer, *, output_dir, resume_checkpoint, buffer_size,
                          max_prompt_length, netlist_diversity_strategy, held_out_examples,
                          prompts_per_step, max_steps, is_main_process, difficulty_weights=None,
@@ -1176,6 +1201,8 @@ def train_with_grpo(
     # Example with per_device_train_batch_size=2, gradient_accumulation_steps=64:
     #   - steps_per_generation=64 (default): generates 2*64=128 samples at once (OOM!)
     #   - steps_per_generation=1: generates 2*1=2 samples at a time (memory efficient)
+    grpo_algo = grpo_algorithm_settings()
+    print(f"[GRPO] algorithm: {grpo_algo}")
     training_args = GRPOConfig(
         output_dir=output_dir,
         ddp_timeout=ddp_timeout,
@@ -1204,9 +1231,21 @@ def train_with_grpo(
         num_generations_eval=fixed_eval_generations if fixed_eval_size else None,
         beta=0.03,                # Keep the frozen SFT reference across resumes.
         temperature=1.0,
-        top_entropy_quantile=0.8,
+        # Train only the top 20% of completion tokens by entropy (the forking tokens of
+        # "Beyond the 80/20 rule"), user 2026-11-24. With token-level ratios the mask picks
+        # the tokens that learn. Under sequence-level ratios it only scaled whole completions.
+        top_entropy_quantile=grpo_algo["top_entropy_quantile"],
         # GRPO-specific options
+        # dapo: token losses summed over the generation batch and divided by its token
+        # count (no length bias), kept on 2026-11-24 like the GDPO advantage scaling.
         loss_type="dapo", # "grpo", "dr_grpo", "dapo", "bnpo", "cispo", default is "dapo"
+        # Each generation batch is used for num_iterations optimizer steps. With 1 the
+        # policy ratio is exactly 1 at its only update and clipping never acts (clip_ratio
+        # 0.0 on every step of GDPO v4 job 521449). With 2 the second update is off-policy,
+        # so the clip range [1 - epsilon, 1 + epsilon_high] bounds it.
+        num_iterations=grpo_algo["num_iterations"],
+        epsilon=grpo_algo["epsilon"],
+        epsilon_high=grpo_algo["epsilon_high"],
         num_generations=max(num_generations, 2),
         steps_per_generation=steps_per_generation,
         max_completion_length=max_completion_length,
@@ -1215,10 +1254,11 @@ def train_with_grpo(
         vllm_server_base_url=vllm_server_url,
         disable_dropout=disable_dropout,
         vllm_importance_sampling_mode=vllm_importance_sampling_mode,
-        importance_sampling_level="sequence", # "token" or "sequence" : sequence provides more stable training and better alignment with sequence-level rewards
-        # Whether to compute importance sampling ratios at the `"token"` or `"sequence"` level.
-        # `"token"`: keeps raw per-token log-probability ratios. 
-        # `"sequence"`: averages them across valid tokens into a single ratio per sequence — generally more stable (see GSPO paper).
+        # "token" (2026-11-24): one ratio per token, so the entropy mask and the per-token
+        # vLLM correction act on single tokens. "sequence" (GSPO) averages the log ratios of
+        # a completion into one ratio; it helps when several updates per batch let ratios
+        # drift (or with MoE models), and it turns per-token weights into one per completion.
+        importance_sampling_level=grpo_algo["importance_sampling_level"],
         # GDPO already applies two scaling stages: first, each reward objective
         # is normalized within its generation group; second, the combined
         # advantage is normalized across the global batch. Setting this to True

@@ -41,11 +41,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-CLAIM_RE = re.compile(r"has been sensitized|differ at \d+ primary output|The pattern detects|is detected",
-                      re.IGNORECASE)
-# A reading turn that says the call missed (checked before CLAIM_RE).
-MISS_RE = re.compile(r"agree on every primary output|No primary output has a 0|does not detect|do not differ|"
-                     r"are identical|has no effect|is not detected", re.IGNORECASE)
+# The reward (profile staged_v2) reads verdicts with the same patterns.
+from atpgllm.training.tool_feedback import READ_DETECTED_RE as CLAIM_RE  # noqa: E402
+from atpgllm.training.tool_feedback import READ_MISS_RE as MISS_RE  # noqa: E402
 
 
 def reading_claims(messages):
