@@ -179,6 +179,9 @@ def main() -> None:
             hint, rich = decode(model, graph, device, args.threshold)
             fh.write(json.dumps({"netlist_key": p["netlist_key"], "fault": p["fault"], "hint": hint,
                                  "rich": rich}) + "\n")
+            # Flush each line: with small lines the 1 MB buffer of /proj held 10 hours of
+            # SW256 ITC'99 hints in memory (2026-11-21), lost on any kill or job time limit.
+            fh.flush()
             for key, value in agreement(hint, p, args.threshold).items():
                 totals[key] += int(value)
             totals["problems"] += 1
