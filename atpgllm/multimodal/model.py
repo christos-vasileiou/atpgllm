@@ -314,22 +314,22 @@ class GraphConditionedCausalLM(nn.Module):
             **decoder_kwargs,
         ).last_hidden_state[:, :-1]
         head = base.get_output_embeddings()
-        scale = getattr(base.config, "logits_scaling", 1.0)
+        from atpgllm.training.inkling_kernels import fused_linear_ce_loss, get_text_config
 
-        def chunk_losses(states: Tensor, chunk_targets: Tensor) -> Tensor:
-            logits = head(states).float() / scale
-            return nn.functional.cross_entropy(logits, chunk_targets, reduction="none")
+        text_cfg = get_text_config(base)
+        scale = float(getattr(text_cfg, "logits_scaling", getattr(base.config, "logits_scaling", 1.0)) or 1.0)
+        softcap = getattr(text_cfg, "final_logit_softcapping", None)
 
-        # In chunks whose logits are recomputed in the backward pass, so
-        # memory does not grow with the number of trained tokens.
         states, kept = hidden[trained], targets[trained]
-        token_losses = torch.cat([
-            checkpoint(chunk_losses, states[i:i + self.LOSS_CHUNK],
-                       kept[i:i + self.LOSS_CHUNK], use_reentrant=False)
-            if torch.is_grad_enabled() else
-            chunk_losses(states[i:i + self.LOSS_CHUNK], kept[i:i + self.LOSS_CHUNK])
-            for i in range(0, states.size(0), self.LOSS_CHUNK)
-        ])
+        token_losses = fused_linear_ce_loss(
+            states,
+            head,
+            kept,
+            reduction="none",
+            softcap=softcap,
+            logits_scaling=scale,
+            chunk_size=self.LOSS_CHUNK,
+        )
         # Mean over examples of each example's token mean: with one example,
         # the causal LM's own loss; with more, padding and length do not
         # change an example's weight.

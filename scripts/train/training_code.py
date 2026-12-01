@@ -460,6 +460,14 @@ def train_with_sft(
     # Synchronize the model's config with the tokenizer's special token IDs
     model = smart_sync_model_config(model, tokenizer)
 
+    from atpgllm.training.inkling_kernels import (
+        _env_enabled as _kernel_env_enabled,
+        liger_flce_available,
+        make_liger_flce_sft_trainer_class,
+        patch_inkling_flex_attention,
+    )
+    patch_inkling_flex_attention(model)
+
     # ------------------------------------------------------------------
     # Loss-mode selection: assistant-only (new, recommended) vs legacy LM.
     # ------------------------------------------------------------------
@@ -639,7 +647,16 @@ def train_with_sft(
         *(_expert_load_callback(model) if moe else []),
     ]
     
-    trainer = SFTTrainer(
+    trainer_cls = SFTTrainer
+    if (
+        _kernel_env_enabled("USE_LIGER_FLCE", default=True)
+        and torch.cuda.is_available()
+        and liger_flce_available()
+    ):
+        trainer_cls = make_liger_flce_sft_trainer_class(SFTTrainer)
+        print("[InklingKernels] Using LigerFusedLinearCrossEntropyLoss in SFTTrainer.")
+
+    trainer = trainer_cls(
         model=model,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,

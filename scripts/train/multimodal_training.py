@@ -512,6 +512,8 @@ def _load_sft_llm(
             )
         if hasattr(base, "enable_input_require_grads"):
             base.enable_input_require_grads()
+    from atpgllm.training.inkling_kernels import patch_inkling_flex_attention
+    patch_inkling_flex_attention(base)
     if adapter_path is not None:
         return PeftModel.from_pretrained(
             base,
@@ -542,6 +544,8 @@ def _load_grpo_llm(
             )
         if hasattr(base, "enable_input_require_grads"):
             base.enable_input_require_grads()
+    from atpgllm.training.inkling_kernels import patch_inkling_flex_attention
+    patch_inkling_flex_attention(base)
     if resume:
         llm = PeftModel.from_pretrained(
             base,

@@ -2534,6 +2534,8 @@ def load_dual_adapter_checkpoint(
             "Dual-adapter resume loaded zero trainable parameters. "
             "Policy adapter must be trainable for GRPO continuation."
         )
+    from atpgllm.training.inkling_kernels import patch_inkling_flex_attention
+    patch_inkling_flex_attention(model)
     return model, tokenizer
 
 
@@ -2589,6 +2591,8 @@ def load_dual_adapter_model(
         toggled_adapter_name = toggle_map[adapter_name]
         model.load_adapter(adapter.parent / toggled_adapter_name, adapter_name=toggled_adapter_name)
 
+    from atpgllm.training.inkling_kernels import patch_inkling_flex_attention
+    patch_inkling_flex_attention(model)
     return model
 
 
