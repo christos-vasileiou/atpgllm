@@ -302,3 +302,35 @@ def test_example_from_context_masks_every_failed_call():
     calls = [m for m in example["messages"] if m.get("tool_calls")]
     assert len(calls) == 2 + len(steps)
     assert "does not detect" in [m["content"] for m in example["messages"] if m["role"] == "assistant"][2]
+
+
+def test_ground_kept_reads_a_raw_backslash_name_and_skips_an_unreadable_vector(tmp_path):
+    """Round 2 of v5r2 (2026-11-30): the model wrote the escaped Verilog output
+    \\s[0] with one raw backslash, which is not valid JSON, and the build aborted."""
+    build = _builder()
+    assert build.output_names('{"y": 1}') == ["y"]
+    assert build.output_names('{"\\s[0]": 1, "n2": 0}') == ["\\s[0]", "n2"]
+    assert build.output_names({"y": 1}) == ["y"]
+    assert build.output_names('{"y": ') is None and build.output_names("3") is None
+
+    def kept(snapshot, output_vector):
+        hit = _path({"a": 1, "b": 1, "c": 1})[1][-1]
+        call = call_message("reasoning", hit["vector"], {"y": 1}, FAULT, "d")
+        call["tool_calls"][0]["function"]["arguments"]["output_vector"] = output_vector
+        final = {"role": "assistant", "content": "<think>\nThe fault sa0 n1 has been sensitized. I can see the "
+                                                 "difference between Good/Bad Machine. To sum up, X\n</think>\n\nX"}
+        return {"messages": PROMPT + [call, tool_message(snapshot), final], "tools": TOOLS}
+
+    snapshot = _path({"a": 1, "b": 1, "c": 1})[1][-1]["snapshot"]
+    escaped = snapshot.replace('"y":', '"\\\\y":')  # the tool answer names the output \y
+    rows = [kept(snapshot, '{"y": 1}'), kept(escaped, '{"\\y": 1}'), kept(snapshot, '{"y": ')]
+    path = tmp_path / "sft_single.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, tools=None, tokenize=True):
+            return [0] * 10
+
+    examples, stats = build.ground_kept(path, tmp_path, Tokenizer(), 1000)
+    assert stats == {"examples": 2, "unreadable_output_vector": 1}
+    assert "primary output: \\y." in examples[1]["messages"][-1]["content"]

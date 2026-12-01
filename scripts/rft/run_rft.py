@@ -421,28 +421,44 @@ def build_retry(r, n, retry):
     again until one detects (the failed call masked from the loss). The kept
     single-call rows are rewritten without the two stock lines. sft.jsonl then
     holds both; build_sft's own file stays as sft_single.jsonl.
+
+    With ``stops_per_level`` the round also gets honest stops (stops.jsonl):
+    trajectories that used every allowed call without a detection, ending in
+    NOT_DETECTED. None found is a warning, not a failure: the round's policy may
+    rarely spend all its calls.
     """
     out = r.path(f"round_{n}", "gen")
     single = out / "sft_single.jsonl"
     if not single.exists():
         shutil.copyfile(out / "sft.jsonl", single)
     target = out / "retry"
+    stops_per_level = int(retry.get("stops_per_level", 0))
     run(["bash", "scripts/rft/with_tetramax.sh", PYTHON, "scripts/retry/build_retry_sft.py",
          "--slots", str(out / "slots*.jsonl"), "--kept", str(single), "--out", str(target),
          "--per_level", retry.get("per_level", 600), "--max_per_problem", retry.get("max_per_problem", 2),
          "--max_steps", retry.get("max_steps", 4), "--max_model_len", r.plan["sft"]["max_model_len"],
+         "--max_calls", r.plan["sample"].get("max_tool_rounds", 8),
+         "--stops_per_level", stops_per_level,
          "--workers", retry.get("workers", 30), "--tool_workers", retry.get("tool_workers", 16)],
         r.path("logs", f"round_{n}_retry.log"), env={"PYTHONPATH": str(REPO)})
     report = read_json(target / "report.json")
     examples = 0
+    names = ["kept_grounded.jsonl", "retry.jsonl"] + (["stops.jsonl"] if stops_per_level else [])
     with open(out / "sft.jsonl", "w") as sink:
-        for name in ("kept_grounded.jsonl", "retry.jsonl"):
+        for name in names:
+            if not (target / name).exists():
+                continue
             for line in open(target / name):
                 sink.write(line)
                 examples += 1
+    stops = (report.get("stops") or {}).get("examples", 0)
+    if stops_per_level and not stops:
+        print(f"[round {n}] WARNING: no honest stop examples (stops asked {stops_per_level} per level): "
+              f"{(report.get('stops') or {}).get('selection')}", flush=True)
     return {"examples": examples, "retry_examples": report["retry_examples"],
             "kept_grounded": (report.get("kept") or {}).get("examples"), "steps": report.get("steps"),
-            "search": report.get("search"), "confirm": report.get("confirm")}
+            "search": report.get("search"), "confirm": report.get("confirm"),
+            "stop_examples": stops, "stops": report.get("stops")}
 
 
 def sft_steps(plan, examples):

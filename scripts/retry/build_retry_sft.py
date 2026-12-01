@@ -18,6 +18,12 @@ not detect the fault. For each candidate:
 ``--kept`` also rewrites an existing single-call sft.jsonl with the stock lines
 replaced (atpgllm.training.retry_trajectories.ground_example).
 
+``--stops_per_level`` adds honest stops (``stops.jsonl``): unhinted trajectories
+that used every allowed call (``--stop_min_calls``, default the cap) and never
+detected. Their calls are simulated again through GDPO's tool handler and kept as
+context, and the one target turn reads the last answer and writes NOT_DETECTED
+(atpgllm.training.retry_trajectories.honest_stop_example).
+
 Run ``confirm`` under the TetraMAX service, like RFT generation::
 
     scripts/rft/with_tetramax.sh python scripts/retry/build_retry_sft.py \\
@@ -490,6 +496,146 @@ def confirm_and_assemble(chosen, rows, out, tool_workers, tokenizer, max_model_l
     return examples, dict(stats), {k: dict(v) for k, v in sorted(by_level.items())}
 
 
+def _executed_calls(slot):
+    """``_slot_calls`` of a slot, without a last call the tool never ran (past the call cap)."""
+    messages = list(slot["messages"])
+    if messages and messages[-1]["role"] == "assistant" and messages[-1].get("tool_calls"):
+        messages = messages[:-1]
+    return _slot_calls({**slot, "messages": messages})
+
+
+def select_stops(patterns, per_level, max_per_problem, seed, min_calls, max_calls=8):
+    """Unhinted trajectories whose calls all missed after using at least ``min_calls`` of ``max_calls``.
+
+    These are the honest stops: the policy spent its call budget without a
+    detecting call, so the right last turn is NOT_DETECTED. ``min_calls``
+    defaults to the cap, so a stop example never teaches giving up while calls
+    are left (calling again after a miss is expected). At most
+    ``max_per_problem`` per problem and ``per_level`` per level.
+    """
+    from atpgllm.training.tool_feedback import read_snapshot
+    by_level = defaultdict(lambda: defaultdict(list))
+    seen = Counter()
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern)):
+            round_name = Path(path).parent.parent.name
+            for line in open(path):
+                slot = json.loads(line)
+                if slot.get("hint_mode") != "none" or slot.get("status") not in ("FINAL", "EXHAUSTED"):
+                    continue
+                if (slot.get("reward_components") or {}).get("detection", 0) >= 1:
+                    continue
+                parsed = _executed_calls(slot)
+                if parsed is None:
+                    seen["not_a_call_trajectory"] += 1
+                    continue
+                _, calls = parsed
+                if not min_calls <= len(calls) <= max_calls:
+                    seen[f"calls_outside_range/{len(calls)}"] += 1
+                    continue
+                try:
+                    readings = [read_snapshot(tool, slot["fault"], list(arguments["output_vector"]))
+                                for _, arguments, tool in calls]
+                except Exception:
+                    seen["tool_unreadable"] += 1
+                    continue
+                if any(reading.detected for reading in readings):
+                    seen["a_call_detected"] += 1
+                    continue
+                seen["candidates"] += 1
+                slot["_round"] = round_name
+                by_level[slot["difficulty"]][tuple(slot["problem"])].append(slot)
+    rng = random.Random(seed)
+    chosen = []
+    for level, problems in sorted(by_level.items()):
+        keys = sorted(problems)
+        rng.shuffle(keys)
+        taken = []
+        for key in keys:
+            slots = problems[key]
+            rng.shuffle(slots)
+            taken += slots[:max_per_problem]
+            if len(taken) >= per_level:
+                break
+        chosen += taken[:per_level]
+        seen[f"chosen/{level}"] = len(taken[:per_level])
+    return chosen, dict(seen)
+
+
+def _confirm_stop(slot):
+    """Simulate every call of a stop trajectory again with GDPO's tool handler; all must miss."""
+    from atpgllm.training.tool_feedback import read_snapshot
+    from atpgllm.training.tools import ToolHelper
+    user, calls = _executed_calls(slot)
+    document = ToolHelper.get_document(user)
+    netlist, doc_id = document["netlist"], document["doc_id"]
+    outputs = list(calls[-1][1]["output_vector"])
+    context = []
+    for message, arguments, _ in calls:
+        snapshot = _tool(arguments["input_vector"], arguments["output_vector"], slot["fault"], doc_id, netlist)
+        if snapshot.startswith("Tool "):
+            return {"status": "tool_error", "detail": snapshot[:200]}
+        if read_snapshot(snapshot, slot["fault"], outputs).detected:
+            return {"status": "a_call_detects_on_tool"}
+        context.append((message, snapshot))
+    return {"status": "confirmed", "context": context, "outputs": outputs}
+
+
+def build_stops(chosen, out, tool_workers, tokenizer, max_model_len, confirm):
+    """Confirm and assemble the honest stop examples into ``stops.jsonl``."""
+    from atpgllm.training.retry_trajectories import honest_stop_example, sft_first_call
+    from atpgllm.training.tools import TOOLS
+    if chosen and confirm and os.environ.get("FAULT_SIM_BACKEND") != "tetramax":
+        raise SystemExit("confirm needs FAULT_SIM_BACKEND=tetramax (run under scripts/rft/with_tetramax.sh)")
+
+    def one(slot):
+        if not confirm:
+            _, calls = _executed_calls(slot)
+            return {"status": "confirmed", "context": [(m, tool) for m, _, tool in calls],
+                    "outputs": list(calls[-1][1]["output_vector"])}
+        return _confirm_stop(slot)
+
+    stats, examples = Counter(), []
+    with ThreadPoolExecutor(max_workers=tool_workers if confirm else 1) as pool:
+        for slot, result in zip(chosen, pool.map(one, chosen)):
+            stats[result["status"]] += 1
+            if result["status"] != "confirmed":
+                continue
+            prompt = [m for m in slot["prompt_messages"] if m["role"] in ("system", "user")]
+            context = [(sft_first_call(message), snapshot) for message, snapshot in result["context"]]
+            example = honest_stop_example(prompt, context, slot["fault"], result["outputs"], TOOLS)
+            length = len(tokenizer.apply_chat_template(example["messages"], tools=TOOLS, tokenize=True))
+            if length > max_model_len:
+                stats["too_long"] += 1
+                continue
+            example["retry"] = {"problem": slot["problem"], "difficulty": slot["difficulty"],
+                                "round": slot["_round"], "kind": slot.get("kind", "combinational"),
+                                "stop": True, "context_calls": len(context), "tokens": length}
+            examples.append(example)
+    stats["examples"] = len(examples)
+    examples.sort(key=lambda e: json.dumps(e["retry"]["problem"]))
+    with open(out / "stops.jsonl", "w") as sink:
+        for example in examples:
+            sink.write(json.dumps(example) + "\n")
+    return examples, dict(stats)
+
+
+def output_names(outputs):
+    """The output nets a kept call names, in its order, or None when the vector
+    cannot be read. The model writes an escaped Verilog name such as \\s[0] with
+    one raw backslash, which is not valid JSON, so a string that fails strict
+    JSON is read again with every backslash taken as a plain character."""
+    if not isinstance(outputs, str):
+        return list(outputs)
+    for text in (outputs, outputs.replace("\\", "\\\\")):
+        try:
+            value = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        return list(value) if isinstance(value, (dict, list)) else None
+    return None
+
+
 def ground_kept(path, out, tokenizer, max_model_len):
     from atpgllm.training.retry_trajectories import ground_example
     from atpgllm.training.tools import TOOLS
@@ -501,8 +647,10 @@ def ground_kept(path, out, tokenizer, max_model_len):
             stats["no_call"] += 1
             continue
         arguments = call["tool_calls"][0]["function"]["arguments"]
-        outputs = arguments["output_vector"]
-        outputs = list(json.loads(outputs) if isinstance(outputs, str) else outputs)
+        outputs = output_names(arguments["output_vector"])
+        if outputs is None:
+            stats["unreadable_output_vector"] += 1
+            continue
         grounded = ground_example(example, arguments["fault"], outputs)
         if grounded is None:
             stats["last_call_does_not_detect"] += 1
@@ -541,6 +689,11 @@ def main():
     parser.add_argument("--no_confirm", action="store_true",
                         help="Use the stored first snapshot and fast-simulator steps (tests only)")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--stops_per_level", type=int, default=0,
+                        help="Slots mode: honest stop examples per level (NOT_DETECTED after the "
+                             "calls all missed), written to stops.jsonl. 0 builds none")
+    parser.add_argument("--stop_min_calls", type=int, default=None,
+                        help="Calls a stop trajectory must have used (default: --max_calls, the cap)")
     args = parser.parse_args()
 
     out = Path(args.out)
@@ -570,6 +723,16 @@ def main():
     if args.kept:
         kept, kept_stats = ground_kept(args.kept, out, tokenizer, args.max_model_len)
         report["kept"] = kept_stats
+    if args.stops_per_level and args.slots:
+        min_calls = args.stop_min_calls if args.stop_min_calls is not None else args.max_calls
+        stop_chosen, stop_selection = select_stops(args.slots, args.stops_per_level, args.max_per_problem,
+                                                   args.seed, min_calls, args.max_calls)
+        print(f"[stops] {len(stop_chosen)} trajectories with {min_calls} or more calls, all missed: "
+              f"{stop_selection}", flush=True)
+        stops, stop_stats = build_stops(stop_chosen, out, args.tool_workers, tokenizer, args.max_model_len,
+                                        not args.no_confirm)
+        report["stops"] = {"selection": stop_selection, "confirm": stop_stats, "examples": len(stops),
+                           "min_calls": min_calls}
     (out / "report.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
 

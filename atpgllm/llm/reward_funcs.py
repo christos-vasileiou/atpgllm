@@ -54,7 +54,14 @@ STAGED_OBJECTIVE_WEIGHTS = (1.0, 0.25, 0.25, 0.15, 0.20, 0.05, 0.10)
 STAGED_V2_OBJECTIVE_KEYS = STAGED_OBJECTIVE_KEYS + ("claim", "reading")
 STAGED_V2_OBJECTIVE_WEIGHTS = STAGED_OBJECTIVE_WEIGHTS + (0.5, 0.3)
 CLAIM_TRUE, CLAIM_FALSE, CLAIM_HONEST_STOP, CLAIM_WRONG_STOP, CLAIM_NONE = 1.0, -1.0, 0.25, -0.5, 0.0
-_STAGED_PROFILES = ('staged', 'staged_v2')
+# Contract ``atpg-rewards-staged-v3`` (``TMAX_REWARD_PROFILE=staged_v3``, 2026-11-28): staged_v2
+# with a cost for ending without a verdict. In the clip A/B (11-25, 11-26) the policy escaped
+# the -1 of a false claim by never finishing: episodes with no verdict rose from 34% to 72%,
+# mostly a ninth call past the 8-call cap, while the +0.25 honest stop was never sampled.
+# A missing verdict now scores like a wrong stop, below the honest stop and above a false claim.
+CLAIM_NONE_V3 = -0.5
+_CLAIM_PROFILES = ('staged_v2', 'staged_v3')
+_STAGED_PROFILES = ('staged',) + _CLAIM_PROFILES
 
 
 def reward_profile():
@@ -67,7 +74,7 @@ def reward_profile():
 
 def active_reward_objectives():
     """A fixed per-run profile; unavailable internals are not negative rewards."""
-    if reward_profile() == 'staged_v2':
+    if reward_profile() in _CLAIM_PROFILES:
         return STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS
     if reward_profile() == 'staged':
         return STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS
@@ -86,7 +93,7 @@ def train_scalar_from_reward_components(components: Dict[str, float]) -> float:
     """Weighted scalar fallback for callers that cannot consume GDPO objectives."""
     profile = reward_profile()
     objective_weights = dict(
-        zip(*((STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS) if profile == 'staged_v2'
+        zip(*((STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS) if profile in _CLAIM_PROFILES
               else (STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS) if profile == 'staged'
               else (ATPG_GDPO_OBJECTIVE_KEYS, ATPG_GDPO_OBJECTIVE_WEIGHTS)))
     )
@@ -598,7 +605,9 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
 
     lib_gate_funcs = kwargs.get("lib_gate_funcs", None)
     staged = reward_profile() in _STAGED_PROFILES
-    staged_v2 = reward_profile() == 'staged_v2'
+    # staged_v3 scores like staged_v2 except a missing verdict (claim_none below).
+    staged_v2 = reward_profile() in _CLAIM_PROFILES
+    claim_none = CLAIM_NONE_V3 if reward_profile() == 'staged_v3' else CLAIM_NONE
     from atpgllm.training.prompt_protocol import fill_dont_cares, prompt_version
     # Under prompt v2 a net left out of a call is x, as the tool reads it.
     fill_calls = prompt_version() == 2
@@ -677,6 +686,7 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 "reading": 0.0,
                 "honest_stop_logonly": 0.0,
                 "false_claim_logonly": 0.0,
+                "no_verdict_logonly": 0.0,
                 "readings_logonly": 0.0,
                 "readings_correct_logonly": 0.0,
                 "readings_wrong_logonly": 0.0,
@@ -1011,15 +1021,16 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
 
             if staged_v2:
                 if final_turn is None or pending:
-                    claim = CLAIM_NONE
+                    claim = claim_none
                 elif target_claimed:
                     claim = CLAIM_TRUE if answer_detects else CLAIM_FALSE
                 elif honest_stop:
                     claim = CLAIM_WRONG_STOP if shown_detected else CLAIM_HONEST_STOP
                 else:
-                    claim = CLAIM_NONE
+                    claim = claim_none
                 readings = _reading_scores(trajectory, shown)
                 out["claim"] = claim
+                out["no_verdict_logonly"] = float(not target_claimed and not honest_stop)
                 out["reading"] = sum(readings) / len(readings) if readings else 0.0
                 out["honest_stop_logonly"] = float(honest_stop)
                 out["false_claim_logonly"] = float(claim == CLAIM_FALSE)
