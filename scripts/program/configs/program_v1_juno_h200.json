@@ -1,0 +1,52 @@
+{
+ "run_dir": "runs/program_v1_tamale2",
+ "dataset": "/work/cxv200006/atpg_program/data/freeset/dataset-test-program-v1-netlist",
+ "sft": {
+  "conf": "scripts/train/configs/sft_granite_4.2_8b_program_v1_juno_h200.conf",
+  "max_steps": 150
+ },
+ "rft": {
+  "conf": "scripts/train/configs/sft_granite_4.2_8b_program_v1_juno_h200.conf",
+  "max_steps": 10,
+  "learning_rate": 5e-05,
+  "circuits": 400,
+  "self_samples": 4,
+  "tp_size": 1,
+  "hint_modes": "none",
+  "add_derivation_rows": true,
+  "patience": 3,
+  "max_rounds": 12,
+  "max_tokens": 32768,
+  "max_model_len": 65536
+ },
+ "gdpo": {
+  "conf": "scripts/train/configs/grpo_granite_4.2_8b_program_v1_juno_h200_tetramax.conf",
+  "max_steps": 30
+ },
+ "eval": {
+  "split": "validation",
+  "rounds": 1,
+  "samples": 1,
+  "tp_size": 1,
+  "max_tokens": 32768,
+  "max_model_len": 65536
+ },
+ "cycles": 6,
+ "patience": 2,
+ "compact_weight": 0.5,
+ "compact_tolerance": 0.005,
+ "netlist_only": true,
+ "sft_dataset": "/work/cxv200006/atpg_program/data/freeset/dataset-test-program-v1-netlist-star",
+ "phases": [
+  "rft",
+  "gdpo",
+  "rft",
+  "gdpo"
+ ],
+ "stages": [
+  "grow",
+  "grow",
+  "compact",
+  "compact"
+ ]
+}

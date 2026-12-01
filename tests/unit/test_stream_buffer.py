@@ -90,6 +90,18 @@ def test_filters_and_duplicates_are_skipped(tmp_path):
         _buffer(data, tmp_path / "m.json", prepare=lambda rows: [None] * len(rows))[0]
 
 
+def test_a_split_with_fewer_distinct_prompts_than_a_chunk_raises(tmp_path):
+    data = _split(tmp_path)  # 60 rows, 6 circuits
+    by_circuit = lambda rows: [dict(row, prompt=row["circuit_id"]) for row in _prepare(rows)]
+    small = RollingPromptBuffer(ShardPermutation(data, seed=1), by_circuit, chunk_size=6, length=12,
+                                ledger_path=tmp_path / "ok.json", settings={}, read_block=5)
+    assert sorted(small[i]["prompt"] for i in range(6)) == [f"c{c}" for c in range(6)]
+    stuck = RollingPromptBuffer(ShardPermutation(data, seed=1), by_circuit, chunk_size=7, length=14,
+                                ledger_path=tmp_path / "stuck.json", settings={}, read_block=5)
+    with pytest.raises(ValueError, match="only 6 distinct prompts"):
+        stuck[0]
+
+
 def _graded_split(tmp_path, rows_per_level=400):
     folder = tmp_path / "train"
     folder.mkdir()

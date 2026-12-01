@@ -291,11 +291,20 @@ class RollingPromptBuffer:
     def _build(self, k: int) -> list:
         pass_index, position = start = self._start(k)
         rows, seen = [], set()
+        seen_at_last_pass = None
         while len(rows) < self.chunk_size:
             if position >= self.source.total:
                 if pass_index > start[0] and not rows:
                     raise ValueError("A full pass over the split produced no training prompt: "
                                      "every row was filtered out (prompt length, gate filter or holdout)")
+                # Rows are unique within a chunk, so a split with fewer distinct prompts than
+                # the chunk size would loop over passes forever (gdpo_p2 on juno, 11-24).
+                if seen_at_last_pass is not None and len(seen) == seen_at_last_pass:
+                    raise ValueError(
+                        f"A full pass over the split added no new prompt: it holds only {len(seen)} "
+                        f"distinct prompts (unique by {self.unique_by!r}) after filters, fewer than "
+                        f"the chunk size {self.chunk_size}. Lower BUFFER_SIZE or use a larger split.")
+                seen_at_last_pass = len(seen)
                 pass_index, position = pass_index + 1, 0
                 print(f"[GRPO buffer] Split exhausted; starting pass {pass_index} in a new order")
             block = list(self.source.rows(pass_index, position, position + self.read_block))

@@ -17,18 +17,28 @@ def runtime_provenance():
     # The staged profile (propagation and controlling stages, answer-verified detection)
     # is its own contract; a v4 checkpoint cannot resume under it, nor the reverse.
     staged = 'propagation' in keys
+    program = os.environ.get('TMAX_REWARD_PROFILE') == 'program'
     # staged_v2 adds the claim and reading objectives: again its own contract.
     staged_v2 = staged and 'claim' in keys
     # staged_v3 has the staged_v2 objectives with a cost for a missing verdict, so only its
     # profile name tells it apart.
     staged_v3 = staged_v2 and os.environ.get('TMAX_REWARD_PROFILE') == 'staged_v3'
-    contract = ('atpg-rewards-staged-v3' if staged_v3 else 'atpg-rewards-staged-v2' if staged_v2
+    contract = ('atpg-rewards-program' if program
+                else 'atpg-rewards-staged-v3' if staged_v3
+                else 'atpg-rewards-staged-v2' if staged_v2
                 else 'atpg-rewards-staged' if staged else 'atpg-rewards-v4')
-    result = {'backend': 'tetramax' if native else 'fast',
+    result = {'backend': 'tetramax' if native or program else 'fast',
               'reward_contract': contract,
               'objectives': list(keys), 'weights': list(weights),
-              'profile': ('staged_v3' if staged_v3 else 'staged_v2' if staged_v2 else 'staged') if staged
-              else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full'}
+              'profile': ('program' if program
+                          else ('staged_v3' if staged_v3 else 'staged_v2' if staged_v2 else 'staged') if staged
+                          else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full')}
+    if program:
+        # The program task always simulates with program_sim (two TetraMAX views).
+        from program_sim import VERSION as PROGRAM_VERSION, fingerprint as program_fingerprint
+        result['program_simulator'] = {'schema': PROGRAM_VERSION, 'fingerprint': program_fingerprint()}
+        result['program_stage'] = os.environ.get('TMAX_PROGRAM_STAGE', 'grow')
+        native = True
     from atpgllm.training.prompt_protocol import prompt_version
     # The prompt and the tool's x rule change what a checkpoint was trained to read. Version 1
     # is left out, so the provenance of earlier checkpoints still matches.

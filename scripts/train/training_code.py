@@ -405,6 +405,9 @@ def train_with_sft(
         initialize_grpo_distributed(int(kwargs.get("ddp_timeout") or 3600), use_ddp=True)
 
     data_manifest = dataset_fingerprint = None
+    if sft_circuit_validation and (Path(dataset_path) / "program_manifest.json").is_file():
+        raise ValueError("--sft_circuit_validation audits v4 single-fault datasets. Program datasets are "
+                         "split by circuit at build time and evaluated with scripts/program/evaluate_program.py.")
     if sft_circuit_validation:
         from atpgllm.training.sft_validation import (
             cached_circuit_validation, check_sft_dataset, load_circuit_train,
@@ -1180,9 +1183,29 @@ def train_with_grpo(
     # =========================================================================
     # REWARD FUNCTION SETUP
     # =========================================================================
-    print("Initializing reward function factory...")
-    reward_factory = RewardFunctionFactory(config_path='sim_config.json')
-    reward_fn = reward_factory.create_reward_function(return_component_dicts=True)
+    program_task = os.environ.get("TMAX_REWARD_PROFILE") == "program"
+    if program_task:
+        # Complete test programs: single-turn rollouts, the reward simulates the
+        # program of each completion and writes the next states for the following
+        # phase (docs/proposals/TEST_PROGRAM_GENERATION.md, Section 6.4).
+        if fixed_eval_size:
+            raise ValueError("The program task evaluates with scripts/program/evaluate_program.py; "
+                             "set --fixed_eval_size 0")
+        from atpgllm.program.reward import ProgramReward
+        from atpgllm.program.task import PROGRAM_TOOLS
+        from fault_sim import fault_sim_backend
+        if fault_sim_backend() != "tetramax":
+            raise ValueError("TMAX_REWARD_PROFILE=program needs FAULT_SIM_BACKEND=tetramax, which also makes a "
+                             "simulator failure on one rank stop every rank before the update")
+        print("Initializing the program reward (TetraMAX, two views per program)...")
+        reward_fn = ProgramReward(dataset_path, push_dir=Path(output_dir) / "pushed_states")
+        trainer_tools, trainer_tool_functions = PROGRAM_TOOLS, {}
+    else:
+        print("Initializing reward function factory...")
+        reward_factory = RewardFunctionFactory(config_path='sim_config.json')
+        reward_fn = reward_factory.create_reward_function(return_component_dicts=True)
+        trainer_tools = TOOLS
+        trainer_tool_functions = {'fault_simulation_tool': fault_simulation_tool_handler}
     if fixed_eval_size:
         from atpgllm.training.fixed_eval import capture_rewards
         reward_fn = capture_rewards(reward_fn, eval_records)
@@ -1313,9 +1336,9 @@ def train_with_grpo(
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
             policy_lora_config=policy_lora_config,
-            tool_functions={'fault_simulation_tool': fault_simulation_tool_handler},
+            tool_functions=trainer_tool_functions,
             callbacks=shared_callbacks,
-            tools=TOOLS,
+            tools=trainer_tools,
             vllm_max_model_len=max_model_len if use_vllm else None,
         )
         if fixed_eval_size:
@@ -1330,7 +1353,10 @@ def train_with_grpo(
             train_dataset=train_dataset,
             processing_class=tokenizer,
             peft_config=peft_config_for_trainer,  # Triggers merge_and_unload if model is PeftModel
-            tool_functions={'fault_simulation_tool': fault_simulation_tool_handler},
+            tool_functions=trainer_tool_functions,
+            # The trainer re-renders reverted prompts with these schemas, so the
+            # program task must pass its own tool (the default is the v4 tool).
+            tools=trainer_tools,
             callbacks=shared_callbacks,
         )
 
