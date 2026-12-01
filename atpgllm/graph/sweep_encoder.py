@@ -96,14 +96,14 @@ class AttentionSweep(nn.Module):
             k = self.k(m).view(-1, heads, d // heads)
             v = self.v(m).view(-1, heads, d // heads)
             a = softmax((q * k).sum(-1) * scale, local, num_nodes=n1 - n0)          # [e, heads]
-            agg = scatter(a.unsqueeze(-1) * v, local, dim=0, dim_size=n1 - n0, reduce="sum")
+            agg = scatter(a.to(v.dtype).unsqueeze(-1) * v, local, dim=0, dim_size=n1 - n0, reduce="sum")
             new = self.cell(x[nodes], self.norm(self.o(agg.reshape(-1, d))))
             if grad:
-                h = h.index_copy(0, nodes, new)
-                attention = attention.index_copy(0, sel, a)
+                h = h.index_copy(0, nodes, new.to(h.dtype))
+                attention = attention.index_copy(0, sel, a.to(attention.dtype))
             else:
-                h.index_copy_(0, nodes, new)
-                attention.index_copy_(0, sel, a)
+                h.index_copy_(0, nodes, new.to(h.dtype))
+                attention.index_copy_(0, sel, a.to(attention.dtype))
         return h, attention
 
 
