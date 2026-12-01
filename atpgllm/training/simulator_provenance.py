@@ -19,12 +19,15 @@ def runtime_provenance():
     staged = 'propagation' in keys
     # staged_v2 adds the claim and reading objectives: again its own contract.
     staged_v2 = staged and 'claim' in keys
-    contract = ('atpg-rewards-staged-v2' if staged_v2 else 'atpg-rewards-staged' if staged
-                else 'atpg-rewards-v4')
+    # staged_v3 has the staged_v2 objectives with a cost for a missing verdict, so only its
+    # profile name tells it apart.
+    staged_v3 = staged_v2 and os.environ.get('TMAX_REWARD_PROFILE') == 'staged_v3'
+    contract = ('atpg-rewards-staged-v3' if staged_v3 else 'atpg-rewards-staged-v2' if staged_v2
+                else 'atpg-rewards-staged' if staged else 'atpg-rewards-v4')
     result = {'backend': 'tetramax' if native else 'fast',
               'reward_contract': contract,
               'objectives': list(keys), 'weights': list(weights),
-              'profile': ('staged_v2' if staged_v2 else 'staged') if staged
+              'profile': ('staged_v3' if staged_v3 else 'staged_v2' if staged_v2 else 'staged') if staged
               else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full'}
     from atpgllm.training.prompt_protocol import prompt_version
     # The prompt and the tool's x rule change what a checkpoint was trained to read. Version 1

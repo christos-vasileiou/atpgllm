@@ -230,6 +230,40 @@ def retry_example_from_context(prompt_messages: List[Dict[str, Any]],
     return {"messages": messages, "tools": tools, "assistant_train": train}
 
 
+def honest_stop_text(reading: SimulationReading, snapshot: str, output_nets: Sequence[str],
+                     fault: str, calls: int) -> str:
+    """The final turn after the last allowed call missed: its reading, then NOT_DETECTED."""
+    from atpgllm.training.prompt_protocol import NOT_DETECTED_FIELD
+    think = (with_outputs(undetected_sentence(reading), snapshot, output_nets)
+             + f" None of the {calls} calls detected {fault}, and no call is left, so I report it"
+             " as not detected instead of claiming a detection the simulator did not show.")
+    return "<think>\n" + think + "\n</think>\n\n" + f'{NOT_DETECTED_FIELD}: "{fault}"\n'
+
+
+def honest_stop_example(prompt_messages: List[Dict[str, Any]],
+                        context: Sequence[Tuple[Dict[str, Any], str]], fault: str,
+                        output_nets: Sequence[str], tools: Any) -> Dict[str, Any]:
+    """The SFT example for an honest stop: every allowed call missed, then NOT_DETECTED.
+
+    ``context`` holds the policy's own calls in order, each with the tool's answer as
+    GDPO's tool returns it, none of which detects the fault. The calls stay context
+    (``assistant_train`` False): the model learns to report the miss after the last
+    allowed call, not to make those calls. Only the final turn is a target.
+    """
+    if not context:
+        raise ValueError("An honest stop example needs at least one call")
+    messages = deepcopy(prompt_messages)
+    for call, snapshot in context:
+        if read_snapshot(snapshot, fault, output_nets).detected:
+            raise ValueError("Every call of an honest stop example must miss the fault")
+        messages += [deepcopy(call), tool_message(snapshot)]
+    last = context[-1][1]
+    reading = read_snapshot(last, fault, output_nets)
+    messages.append({"role": "assistant",
+                     "content": honest_stop_text(reading, last, output_nets, fault, len(context))})
+    return {"messages": messages, "tools": tools, "assistant_train": [False] * len(context) + [True]}
+
+
 def sft_first_call(slot_message: Dict[str, Any]) -> Dict[str, Any]:
     """A slot's assistant call in the SFT layout, as build_sft writes it."""
     entry = {"role": "assistant", "content": slot_message.get("content") or ""}

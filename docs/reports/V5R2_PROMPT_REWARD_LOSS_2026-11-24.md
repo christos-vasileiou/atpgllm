@@ -59,8 +59,8 @@ An honest stop is a complete final turn for `format`. The verdict parser is shar
 |---|---|---|---|
 | `IMPORTANCE_SAMPLING_LEVEL` | sequence (hard-coded) | token | with one ratio per token the entropy mask picks the tokens that learn |
 | `TOP_ENTROPY_QUANTILE` | 0.8 | 0.2 | the top 20% of tokens by entropy (the forking tokens) |
-| `NUM_ITERATIONS` | 1 | from the clip A/B | 1 means ratio 1 at the only update, so clipping never acts |
-| `EPSILON`, `EPSILON_HIGH` | 0.2, 0.2 | 0.2, from the clip A/B | DAPO raised upper bound 0.28 |
+| `NUM_ITERATIONS` | 1 | 1 (clip A/B, 2026-11-26) | 1 means ratio 1 at the only update, so clipping never acts |
+| `EPSILON`, `EPSILON_HIGH` | 0.2, 0.2 | 0.2, 0.2 (clip A/B) | the range only acts when `NUM_ITERATIONS` is above 1 |
 | `loss_type` | dapo | dapo | kept |
 | GDPO advantage scaling | per objective per group, then batch | same | kept (`scale_rewards=False`) |
 
@@ -69,7 +69,23 @@ Clipping was measured inactive: clip ratio 0.0 on all 20 logged steps of GDPO v4
 warm-up checkpoint-100 with the v1 prompt and the settings above, 16 prompts x 8 completions per
 generation batch, same prompts in both arms: `mu1` one step per batch (12 steps), `mu2` two steps
 per batch with the clip range [0.8, 1.28] (24 steps). It compares clip ratios, rewards on the same
-generation batches and the 100-fault fixed evaluation at the start and the end.
+generation batches and the 250-fault fixed evaluation at the start and the end
+(`compare_clip_ab.py` in the juno `atpg_v5r` folder).
+
+**Result (2026-11-26).** Both arms start at 17.2% answer detection, with the same outcome on every
+fault. After the same 12 generation batches, mu2 detects 18.0% and mu1 16.8% (paired change +1.2
+points, 95% interval -4.4 to +6.8). A tool call detects on 28.0% against 22.8% (+5.2, -0.4 to +11.2),
+and false claims are 9.2% against 11.6%. The second update does make clipping act, but at learning
+rate 5e-6 one LoRA update moves the policy so little that the range clips 0.07% of tokens on average
+(at most 0.15%). The test therefore measured more policy movement per batch rather than clipping. It
+costs 51 against 36 minutes per batch, and entropy falls faster (0.080 against 0.101 at batch 12).
+**Decision:** `NUM_ITERATIONS=1`, `EPSILON_HIGH=0.2`, the committed defaults.
+
+In both arms about 72% of episodes end without a verdict and none ends with `NOT_DETECTED`. These arms
+ran the v1 prompt, which has no `NOT_DETECTED` rule, so the same numbers under prompt v2 come from
+the RFT phase 1 start evaluation. That evaluation scores with the default profile, so its slots are
+rescored offline for the claim categories. A cost for ending without a verdict and examples that end
+with `NOT_DETECTED` wait for that result.
 
 ## 5. Window 65,536
 

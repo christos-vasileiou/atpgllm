@@ -34,7 +34,9 @@
    "max_per_problem": 2,
    "max_steps": 4,
    "workers": 30,
-   "tool_workers": 16
+   "tool_workers": 16,
+   "stops_per_level": 100,
+   "_stops_comment": "2026-11-28: honest stops from the round's own unhinted trajectories that used all 8 calls without a detection, ending in NOT_DETECTED (only the last turn is trained). The clip A/B showed 0 honest stops and no verdict on about 72% of episodes, mostly a ninth call past the cap, and none of the 24,098 warm-up retry rows ends with NOT_DETECTED."
   }
  },
  "sft": {
