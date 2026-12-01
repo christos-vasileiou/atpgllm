@@ -488,7 +488,8 @@ def _base_llm(args: argparse.Namespace):
             bnb_4bit_compute_dtype=torch.bfloat16,
             bnb_4bit_use_double_quant=True,
         )
-    return auto_cls.from_pretrained(model_path, **kwargs)
+    from atpgllm.training.model_utils import _from_pretrained_safe_kernels
+    return _from_pretrained_safe_kernels(auto_cls, model_path, kwargs)
 
 
 def _load_sft_llm(

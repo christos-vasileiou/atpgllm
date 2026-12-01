@@ -2577,7 +2577,8 @@ def load_dual_adapter_model(
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.bfloat16,
         )
-    base_model = auto_cls.from_pretrained(base_model_name, **load_kwargs)
+    from atpgllm.training.model_utils import _from_pretrained_safe_kernels
+    base_model = _from_pretrained_safe_kernels(auto_cls, base_model_name, load_kwargs)
 
     # Load SFT adapter
     model = PeftModel.from_pretrained(base_model, adapter.as_posix(), adapter_name=REFERENCE_ADAPTER_NAME)

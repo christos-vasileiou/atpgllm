@@ -175,6 +175,39 @@ def _resolve_auto_model_class(model_name: str):
     return AutoModelForCausalLM, None
 
 
+def _from_pretrained_safe_kernels(auto_cls, model_name: str, pretrained_kwargs: dict):
+    """Call ``auto_cls.from_pretrained`` with offline Hub-kernel fallback.
+
+    Transformers >= 5.25 enables ``use_kernels=True`` on CUDA by default and may
+    raise in ``HF_HUB_OFFLINE=1`` mode if a ``kernels-community/*`` repo is not
+    pre-cached. Honor ``USE_KERNELS=0`` and fall back to ``use_kernels=False``
+    on offline kernel-cache errors instead of aborting the job.
+    """
+    import inspect
+    kwargs = dict(pretrained_kwargs)
+    sig = inspect.signature(auto_cls.from_pretrained)
+    accepts_use_kernels = (
+        "use_kernels" in sig.parameters
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    )
+    use_kernels_env = os.environ.get("USE_KERNELS", "").strip().lower()
+    if accepts_use_kernels and use_kernels_env in ("0", "false", "no", "off"):
+        kwargs["use_kernels"] = False
+    try:
+        return auto_cls.from_pretrained(model_name, **kwargs)
+    except ValueError as exc:
+        msg = str(exc)
+        if accepts_use_kernels and ("offline mode" in msg or "kernels-community" in msg):
+            print(
+                f"[model_utils] Hub kernel unavailable offline ({exc}); "
+                "retrying from_pretrained with use_kernels=False.",
+                flush=True,
+            )
+            kwargs["use_kernels"] = False
+            return auto_cls.from_pretrained(model_name, **kwargs)
+        raise
+
+
 def load_quantised_model(
     model_name: str,
     device_map: str | dict = "auto",
@@ -236,7 +269,7 @@ def load_quantised_model(
         max_memory = infer_per_gpu_max_memory()
     if max_memory is not None:
         pretrained_kwargs["max_memory"] = max_memory
-    model = auto_cls.from_pretrained(model_name, **pretrained_kwargs)
+    model = _from_pretrained_safe_kernels(auto_cls, model_name, pretrained_kwargs)
     return model
 
 
