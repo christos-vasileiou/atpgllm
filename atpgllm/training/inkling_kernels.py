@@ -21,14 +21,36 @@
 from __future__ import annotations
 
 import os
+import sys
+import sysconfig
 from collections import OrderedDict
 from functools import lru_cache
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any, Optional
 
 import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
+
+
+def _ensure_python_headers_for_triton() -> None:
+    """Expose venv-local Python.h via C_INCLUDE_PATH on clusters lacking system python-devel."""
+    sys_inc = sysconfig.get_path("include")
+    if sys_inc and (Path(sys_inc) / "Python.h").is_file():
+        return
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates = [
+        Path(sys.prefix) / "include" / ver,
+        Path(sys.prefix) / "include",
+    ]
+    for cand in candidates:
+        if (cand / "Python.h").is_file():
+            existing = os.environ.get("C_INCLUDE_PATH", "")
+            parts = [p for p in existing.split(":") if p]
+            if str(cand) not in parts:
+                os.environ["C_INCLUDE_PATH"] = f"{cand}:{existing}" if existing else str(cand)
+            return
 
 
 def _env_enabled(name: str, default: bool = True) -> bool:
@@ -130,6 +152,7 @@ def _inkling_flex_attention_impl(
 
 @lru_cache(maxsize=2)
 def _get_compiled_inkling_flex_attention(compile_kernel: bool = True):
+    _ensure_python_headers_for_triton()
     if not compile_kernel:
         return _inkling_flex_attention_impl
     return torch.compile(_inkling_flex_attention_impl, dynamic=True)
@@ -491,6 +514,7 @@ def fused_linear_ce_loss(
     cap = float(softcap) if softcap is not None and float(softcap) > 0.0 else None
 
     if use_liger and scaled_hidden.is_cuda and liger_flce_available():
+        _ensure_python_headers_for_triton()
         from liger_kernel.transformers import LigerFusedLinearCrossEntropyLoss
 
         # When logits_scaling != 1.0 and bias is present, Liger would add bias unscaled;
