@@ -26,6 +26,8 @@ shift || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
+# Ensure this checkout wins over any editable install from another tree.
+export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 # --- activate virtual environment (same resolution as run_training_code.sh) ---
 if [ -n "${PYTHON_VENV:-}" ]; then
