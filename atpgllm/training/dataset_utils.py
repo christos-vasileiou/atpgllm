@@ -112,12 +112,24 @@ def _vectors_to_text(messages: list[dict]) -> list[dict]:
     return messages
 
 
+def record_tools(record: dict, use_tools: bool):
+    """The tool schemas a record is rendered with: the program tool for program rows."""
+    if not use_tools:
+        return None
+    from atpgllm.training.conversation import is_program_record
+    if is_program_record(record):
+        from atpgllm.program.task import PROGRAM_TOOLS
+        return PROGRAM_TOOLS
+    return TOOLS
+
+
 def _format_sft_messages_record(record: dict, use_tools: bool, vectors_as_text: bool = False) -> dict:
+    tools = record_tools(record, use_tools)
     convo = ConversationExample.from_record(record, use_tools=use_tools)
     messages = _vectors_to_text(convo.messages) if vectors_as_text else convo.messages
     out: dict = {"messages": messages}
     if use_tools:
-        out["tools"] = TOOLS
+        out["tools"] = tools
     return out
 
 
@@ -175,11 +187,11 @@ def _classify_sft_messages_batch(
     prompt_texts = [
         tokenizer.apply_chat_template(
             msgs,
-            tools=tools,
+            tools=record_tools(batch[idx], use_tools),
             add_generation_prompt=True,
             tokenize=False,
         )
-        for _, msgs in candidates
+        for idx, msgs in candidates
     ]
     encodings = tokenizer(
         prompt_texts,
@@ -213,7 +225,7 @@ def _mark_too_long(
     texts = [
         tokenizer.apply_chat_template(
             _format_sft_messages_record(copy.deepcopy(batch[i]), use_tools)["messages"],
-            tools=tools,
+            tools=record_tools(batch[i], use_tools),
             tokenize=False,
         )
         for i in ok
@@ -932,7 +944,7 @@ def format_grpo_record(record: dict, tokenizer: AutoTokenizer, use_tools: bool) 
     ]
     prompt = tokenizer.apply_chat_template(
         prompt_messages, tokenize=False,
-        tools=TOOLS if use_tools else None,
+        tools=record_tools(record, use_tools),
         add_generation_prompt=True,
     )
     return {"prompt": prompt, **record}
@@ -1071,7 +1083,7 @@ def format_dataset_for_training(
                 convo = ConversationExample.from_record(record, use_tools=use_tools)
                 prompt = tokenizer.apply_chat_template(
                     convo.messages, tokenize=False,
-                    tools=TOOLS if use_tools else None,
+                    tools=record_tools(record, use_tools),
                 )
                 return {"text": prompt}
 

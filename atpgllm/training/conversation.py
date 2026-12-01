@@ -208,6 +208,11 @@ def convert_netlist_to_json_payload(record: Dict[str, Any]) -> None:
     json_payload = {"doc_id": doc_id, "netlist": netlist_content}
     record["netlist"] = json_payload
 
+def is_program_record(record: Dict[str, Any]) -> bool:
+    """A row of dataset-test-program (complete test programs), not a v4 single-fault row."""
+    return isinstance(record, dict) and "row_kind" in record and "program_after" in record
+
+
 @dataclass
 class ConversationExample:
     """Internal container for a single training example."""
@@ -286,6 +291,9 @@ class ConversationExample:
         record: Dict[str, Any], use_tools: bool = False,
     ) -> List[Dict[str, str]]:
         """System + user messages only (for prompt-length checks without full SFT format)."""
+        if is_program_record(record):
+            from atpgllm.program.task import prompt_messages
+            return prompt_messages(record)
         prep = ConversationExample._prepare_record(record)
         messages: List[Dict[str, str]] = []
         if prep["system_content"]:
@@ -336,6 +344,10 @@ class ConversationExample:
         13. non_controlling_nets <- from 'backtrack_nets' (sensitizing inputs)
         14. snapshot            <- from 'snapshot'
         """
+        if is_program_record(record):
+            from atpgllm.program.task import messages as program_messages
+            return ConversationExample(messages=program_messages(record))
+
         prep = ConversationExample._prepare_record(record)
         system_content = prep["system_content"]
         user_content = prep["user_content"]

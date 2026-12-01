@@ -46,13 +46,17 @@ STAGED_OBJECTIVE_WEIGHTS = (1.0, 0.25, 0.25, 0.15, 0.20, 0.05, 0.10)
 def reward_profile():
     """The active reward profile name."""
     profile = os.environ.get('TMAX_REWARD_PROFILE')
-    if profile == 'staged':
+    if profile in ('staged', 'program'):
         return profile
     return (profile or 'po') if using_native_simulator() else 'full'
 
 
 def active_reward_objectives():
     """A fixed per-run profile; unavailable internals are not negative rewards."""
+    if reward_profile() == 'program':
+        # Complete test programs (atpgllm.program.reward), always on TetraMAX.
+        from atpgllm.program.reward import program_objectives
+        return program_objectives()
     if reward_profile() == 'staged':
         return STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS
     if not using_native_simulator():
@@ -68,7 +72,7 @@ def active_reward_objectives():
 
 def train_scalar_from_reward_components(components: Dict[str, float]) -> float:
     """Weighted scalar fallback for callers that cannot consume GDPO objectives."""
-    objective_weights = dict(
+    objective_weights = dict(zip(*active_reward_objectives())) if reward_profile() == 'program' else dict(
         zip(*((STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS) if reward_profile() == 'staged'
               else (ATPG_GDPO_OBJECTIVE_KEYS, ATPG_GDPO_OBJECTIVE_WEIGHTS)))
     )

@@ -17,10 +17,19 @@ def runtime_provenance():
     # The staged profile (propagation and controlling stages, answer-verified detection)
     # is its own contract; a v4 checkpoint cannot resume under it, nor the reverse.
     staged = 'propagation' in keys
-    result = {'backend': 'tetramax' if native else 'fast',
-              'reward_contract': 'atpg-rewards-staged' if staged else 'atpg-rewards-v4',
+    program = os.environ.get('TMAX_REWARD_PROFILE') == 'program'
+    result = {'backend': 'tetramax' if native or program else 'fast',
+              'reward_contract': ('atpg-rewards-program' if program else
+                                  'atpg-rewards-staged' if staged else 'atpg-rewards-v4'),
               'objectives': list(keys), 'weights': list(weights),
-              'profile': 'staged' if staged else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full'}
+              'profile': 'program' if program else 'staged' if staged else
+                         os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full'}
+    if program:
+        # The program task always simulates with program_sim (two TetraMAX views).
+        from program_sim import VERSION as PROGRAM_VERSION, fingerprint as program_fingerprint
+        result['program_simulator'] = {'schema': PROGRAM_VERSION, 'fingerprint': program_fingerprint()}
+        result['program_stage'] = os.environ.get('TMAX_PROGRAM_STAGE', 'grow')
+        native = True
     if native:
         from tetramax_backend import configuration, _identity, VERSION
         if os.environ.get('TMAX_SERVER_FILE') or os.environ.get('TMAX_SERVER_URL'):

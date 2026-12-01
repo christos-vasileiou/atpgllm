@@ -1,0 +1,31 @@
+{
+ "run_dir": "runs/program_v1_a100",
+ "dataset": "../data/freeset/dataset-test-program-v1-netlist",
+ "sft": {
+  "conf": "scripts/train/configs/sft_granite_4.2_8b_program_v1_a100.conf",
+  "max_steps": 300
+ },
+ "rft": {
+  "conf": "scripts/train/configs/sft_granite_4.2_8b_program_v1_a100.conf",
+  "max_steps": 60,
+  "learning_rate": 5e-05,
+  "circuits": 400,
+  "self_samples": 4,
+  "tp_size": 2
+ },
+ "gdpo": {
+  "conf": "scripts/train/configs/grpo_granite_4.2_8b_program_v1_a100_tetramax.conf",
+  "max_steps": 30
+ },
+ "eval": {
+  "split": "validation",
+  "rounds": 1,
+  "samples": 1,
+  "tp_size": 2
+ },
+ "cycles": 6,
+ "patience": 2,
+ "compact_weight": 0.5,
+ "compact_tolerance": 0.005,
+ "netlist_only": true
+}
