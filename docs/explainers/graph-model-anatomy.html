@@ -1,0 +1,891 @@
+<title>Graph Model Anatomy</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+/* Layout: one reading column of about 70ch, wide tables and schematics scroll in their own frames. */
+:root {
+  --bg: #f5f6f8;
+  --fg: #1a2330;
+  --muted: #586473;
+  --panel: #ffffff;
+  --line: #cfd6df;
+  --accent: #23539f;
+  --accent-soft: #e5ecf8;
+  --fault: #b8620a;
+  --fault-soft: #fdf0e0;
+  --ok: #2c7a4b;
+  --ok-soft: #e4f3ea;
+  --code: #edf0f4;
+  --font-body: "IBM Plex Sans", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-head: "IBM Plex Sans Condensed", "Arial Narrow", "IBM Plex Sans", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #10151c; --fg: #e2e7ee; --muted: #98a4b3; --panel: #17202b; --line: #2d3947;
+    --accent: #80aaf0; --accent-soft: #1c2a40; --fault: #f0a24a; --fault-soft: #35260f;
+    --ok: #63c38f; --ok-soft: #15301f; --code: #1b2430; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #10151c; --fg: #e2e7ee; --muted: #98a4b3; --panel: #17202b; --line: #2d3947;
+  --accent: #80aaf0; --accent-soft: #1c2a40; --fault: #f0a24a; --fault-soft: #35260f;
+  --ok: #63c38f; --ok-soft: #15301f; --code: #1b2430; color-scheme: dark;
+}
+body {
+  background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 16px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 64px;
+}
+main { max-width: 74rem; margin: 0 auto; display: grid; gap: 48px; }
+.col { max-width: 44rem; }
+header { display: grid; gap: 10px; }
+.eyebrow { font-family: var(--font-mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+h1 { font-family: var(--font-head); font-weight: 600; font-size: clamp(34px, 6vw, 52px); line-height: 1.05; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--font-head); font-weight: 600; font-size: 28px; line-height: 1.15; margin: 0 0 12px; text-wrap: balance; }
+h3 { font-family: var(--font-head); font-weight: 600; font-size: 20px; margin: 24px 0 8px; }
+p { margin: 0 0 12px; }
+.lede { font-size: 19px; color: var(--fg); max-width: 44rem; }
+.meta { color: var(--muted); font-size: 14px; }
+code, .mono { font-family: var(--font-mono); font-size: .88em; background: var(--code); padding: 1px 5px; border-radius: 4px; }
+section { display: grid; gap: 4px; }
+.callout { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 14px 18px; max-width: 44rem; }
+.callout.fault { border-color: var(--fault); background: var(--fault-soft); }
+.callout strong { font-weight: 600; }
+.frame { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.frame svg { display: block; min-width: 720px; width: 100%; height: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; line-height: 1.45; }
+th, td { text-align: left; vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+th { font-family: var(--font-head); font-weight: 600; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); background: var(--panel); position: sticky; top: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tbody tr:last-child td { border-bottom: none; }
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.tablewrap table { min-width: 760px; }
+.pill { display: inline-block; font-family: var(--font-mono); font-size: 12px; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+.pill.yes { background: var(--ok-soft); color: var(--ok); }
+.pill.no { background: var(--code); color: var(--muted); }
+.pill.part { background: var(--accent-soft); color: var(--accent); }
+.pill.fault { background: var(--fault-soft); color: var(--fault); }
+ol.steps { margin: 0; padding-left: 22px; display: grid; gap: 8px; max-width: 44rem; }
+ul.plain { margin: 0; padding-left: 20px; display: grid; gap: 6px; max-width: 44rem; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.two > div { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 16px 18px; }
+.two h3 { margin-top: 0; }
+.best td { font-weight: 600; }
+/* schematic */
+svg text { font-family: var(--font-body); fill: var(--fg); }
+svg .small { font-size: 12px; fill: var(--muted); }
+svg .mono { font-family: var(--font-mono); font-size: 13px; background: none; }
+svg .box { fill: var(--panel); stroke: var(--line); stroke-width: 1.5; }
+svg .box.acc { stroke: var(--accent); fill: var(--accent-soft); }
+svg .box.flt { stroke: var(--fault); fill: var(--fault-soft); }
+svg .box.ok { stroke: var(--ok); fill: var(--ok-soft); }
+svg .wire { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+svg .wire.acc { stroke: var(--accent); stroke-width: 2; }
+svg .wire.flt { stroke: var(--fault); stroke-width: 2.2; }
+svg .head { fill: var(--muted); }
+svg .head.acc { fill: var(--accent); }
+svg .head.flt { fill: var(--fault); }
+svg .loop { stroke: var(--ok); stroke-width: 1.6; fill: none; stroke-dasharray: 5 4; }
+a { color: var(--accent); }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+pre.code { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.5; background: var(--code); padding: 12px 14px; border-radius: 8px; overflow-x: auto; margin: 0; white-space: pre; }
+.example { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 16px 18px; display: grid; gap: 12px; min-width: 0; }
+.example h3 { margin: 0; }
+.example table { min-width: 560px; }
+.quote { font-family: var(--font-mono); font-size: 13px; background: var(--code); padding: 8px 10px; border-radius: 6px; overflow-wrap: anywhere; }
+.label { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-family: var(--font-head); font-weight: 600; }
+.bad { color: var(--fault); font-weight: 600; }
+.good { color: var(--ok); font-weight: 600; }
+details summary { cursor: pointer; color: var(--accent); }
+details pre { max-height: 420px; overflow: auto; }
+footer { color: var(--muted); font-size: 14px; max-width: 44rem; }
+@media (max-width: 520px) { body { font-size: 15px; } .lede { font-size: 17px; } h2 { font-size: 24px; } }
+</style>
+
+<main>
+  <header>
+    <div class="eyebrow">Language of Test · graph side of the BRIDGES re-test</div>
+    <h1>Graph Model Anatomy</h1>
+    <p class="lede">How the graph models turn a netlist and one stuck-at fault into a test pattern. This page covers the encoders G, A, A2, S and S-W, the query former, every head, the scripted search, and how each part scales.</p>
+    <p class="meta">Built from the code on 2026-11-19 (branches <code>stage-ab</code> and <code>size-wiring</code>). Detection figures are first-call rates on the 603 held-out v5 rows.</p>
+  </header>
+
+  <section>
+    <h2>What goes in and what comes out</h2>
+    <p class="col">The model reads the circuit's structure and the fault, and predicts which inputs must be set and to what. A scripted search, plain code with no weights, turns that prediction into a pattern, and the fast simulator checks whether the pattern detects the fault.</p>
+    <div class="frame" role="img" aria-label="Pipeline from netlist and fault to a checked test pattern">
+      <svg viewBox="0 0 1160 230" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="arok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" style="fill: var(--ok)"/></marker>
+        </defs>
+        <rect class="box flt" x="12" y="40" width="140" height="104" rx="8"/>
+        <text x="82" y="68" text-anchor="middle" font-weight="600">Netlist</text>
+        <text x="82" y="90" text-anchor="middle" class="small">and one fault</text>
+        <text x="82" y="116" text-anchor="middle" class="mono" style="fill: var(--fault)">sa0 n1</text>
+
+        <rect class="box" x="182" y="40" width="160" height="104" rx="8"/>
+        <text x="262" y="68" text-anchor="middle" font-weight="600">Graph</text>
+        <text x="262" y="90" text-anchor="middle" class="small">node per gate and port</text>
+        <text x="262" y="106" text-anchor="middle" class="small">edge per wire</text>
+        <text x="262" y="122" text-anchor="middle" class="small">flags on the fault site</text>
+
+        <rect class="box acc" x="372" y="40" width="160" height="104" rx="8"/>
+        <text x="452" y="68" text-anchor="middle" font-weight="600">Encoder</text>
+        <text x="452" y="90" text-anchor="middle" class="small">G, A, A2, S or S-W</text>
+        <text x="452" y="106" text-anchor="middle" class="small">one vector per node</text>
+
+        <rect class="box" x="562" y="40" width="160" height="104" rx="8"/>
+        <text x="642" y="68" text-anchor="middle" font-weight="600">Query former</text>
+        <text x="642" y="90" text-anchor="middle" class="small">16 queries seeded</text>
+        <text x="642" y="106" text-anchor="middle" class="small">at the fault site</text>
+
+        <rect class="box" x="752" y="40" width="140" height="104" rx="8"/>
+        <text x="822" y="68" text-anchor="middle" font-weight="600">Heads</text>
+        <text x="822" y="90" text-anchor="middle" class="small">care and value</text>
+        <text x="822" y="106" text-anchor="middle" class="small">for the search</text>
+        <text x="822" y="122" text-anchor="middle" class="small">others train only</text>
+
+        <rect class="box" x="922" y="40" width="110" height="104" rx="8"/>
+        <text x="977" y="68" text-anchor="middle" font-weight="600">Scripted</text>
+        <text x="977" y="86" text-anchor="middle" font-weight="600">search</text>
+        <text x="977" y="106" text-anchor="middle" class="small">a pattern per</text>
+        <text x="977" y="122" text-anchor="middle" class="small">attempt, 16 max</text>
+
+        <rect class="box ok" x="1052" y="40" width="96" height="104" rx="8"/>
+        <text x="1100" y="68" text-anchor="middle" font-weight="600">Fast</text>
+        <text x="1100" y="86" text-anchor="middle" font-weight="600">simulator</text>
+        <text x="1100" y="110" text-anchor="middle" class="small">detected?</text>
+
+        <path class="wire" d="M152 92 H180" marker-end="url(#ar)"/>
+        <path class="wire" d="M342 92 H370" marker-end="url(#ar)"/>
+        <path class="wire" d="M532 92 H560" marker-end="url(#ar)"/>
+        <path class="wire" d="M722 92 H750" marker-end="url(#ar)"/>
+        <path class="wire" d="M892 92 H920" marker-end="url(#ar)"/>
+        <path class="wire" d="M1032 92 H1050" marker-end="url(#ar)"/>
+        <path class="loop" d="M1100 144 V186 H977 V146" marker-end="url(#arok)"/>
+        <text x="1040" y="206" text-anchor="middle" class="small">no: try the next attempt</text>
+        <text x="82" y="24" text-anchor="middle" class="small">input</text>
+        <text x="452" y="24" text-anchor="middle" class="small">learned</text>
+        <text x="642" y="24" text-anchor="middle" class="small">learned</text>
+        <text x="822" y="24" text-anchor="middle" class="small">learned</text>
+        <text x="977" y="24" text-anchor="middle" class="small">fixed rules</text>
+        <text x="1100" y="24" text-anchor="middle" class="small">exact logic</text>
+      </svg>
+    </div>
+    <div class="callout fault" style="margin-top:14px">
+      <strong>No test vector goes into the model.</strong> The graph copies the circuit's wiring, not its logic values. The fault is a flag on the fault site and on the edges of the faulty net. The encoder passes learned vectors along the wires, and nothing in it holds a 0 or a 1. A2's good and faulty states are learned vectors too. The only place where real logic values are computed is the simulator at the end.
+    </div>
+  </section>
+
+  <section>
+    <h2>Two meanings of "head"</h2>
+    <div class="two">
+      <div>
+        <h3>Output heads</h3>
+        <p>Small networks on top of the node vectors or the queries that predict a label: which inputs to set, their values, which gates carry the fault effect, which outputs see it, signal probability, and the text facts. Each has its own loss. After training only some of them are read.</p>
+      </div>
+      <div>
+        <h3>S's fault head</h3>
+        <p>A part of the size encoder S, not a predictor. S computes its node vectors once without the fault. The fault head is the step that makes the vectors around the fault depend on the fault. It has no loss of its own and learns through all the output heads. The wiring-aware head of S-W changes this step.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>The five encoders</h2>
+    <p class="col">Every encoder hands the same thing to the query former: one vector per node. They differ in how information moves through the circuit and where the fault enters.</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Encoder</th><th>What it computes</th><th>How far a gate sees</th><th>Where the fault enters</th><th>Work per fault</th><th class="num">First call</th></tr></thead>
+        <tbody>
+          <tr><td><strong>G</strong> (r3s's design)</td><td>6 layers of GIN message passing, each layer in both directions along the wires, outputs of all layers concatenated</td><td>6 hops</td><td>flags in the node features and on the faulty net's edges</td><td>the whole circuit</td><td class="num">70.3%</td></tr>
+          <tr class="best"><td><strong>A</strong> (sweep)</td><td>one pass from the inputs to the outputs in logic order, then one back. At each gate, attention over its input wires, then a GRU update</td><td>the whole depth</td><td>flags in the node features and on the faulty net's edges</td><td>the whole circuit</td><td class="num">79.4%</td></tr>
+          <tr><td><strong>A2</strong></td><td>A with two forward passes, one without the fault and one with a learned stuck vector on the faulty net, then a backward pass that reads both and their difference</td><td>the whole depth</td><td>the faulty forward pass</td><td>the whole circuit, twice forward</td><td class="num">76.9%</td></tr>
+          <tr><td><strong>S</strong> (bounded view)</td><td>A's sweep once per circuit without the fault, on size-free local features. Then the fault head over at most 256 nets around the fault, 64 side tokens and 4 summary tokens</td><td>the trunk sees the whole depth, the fault part sees only the view</td><td>roles, hop distance and the stuck value on the view tokens</td><td>at most 324 tokens, whatever the circuit size</td><td class="num">60.4%</td></tr>
+          <tr><td><strong>S-W</strong> (wiring)</td><td>S plus A's sweep over the view's own wires, run with the fault marked, before the fault head</td><td>as S</td><td>as S, plus the fault on the view's wires</td><td>at most 324 tokens</td><td class="num">training</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="meta" style="margin-top:8px">Retraining the same recipe moves the first-call rate by about 2 points, so gaps smaller than that are noise. Deeper GINs (12 and 18 layers) scored 70.1% and 69.2%.</p>
+  </section>
+
+  <section>
+    <h2>S in detail, and what the wiring adds</h2>
+    <ol class="steps">
+      <li><strong>Trunk, once per circuit.</strong> A's forward and backward sweep on the gate type and six local features: log level, log reverse level, log fan-in and fan-out, and input and output flags. No feature is divided by a circuit-wide maximum, so a gate keeps its vector when the circuit around it grows. The trunk never sees the fault.</li>
+      <li><strong>View, per fault.</strong> The fault net, its fan-in, the paths to the outputs, the side inputs of the path gates and their fan-in cones, nearest first, up to 256 nets. Inputs of view gates that do not fit become side tokens, up to 64. On v5 the view holds 94.5% of the care mass.</li>
+      <li><strong>Fault head, per fault.</strong> A 2-layer transformer over the view tokens. Each token carries its trunk vector, a role (fault, fanin, path or side), its log hop distance to the fault, and on the fault token the stuck value. Four summary tokens come from the circuit's cut spectrum.</li>
+      <li><strong>Queries read the view only.</strong> Nodes outside the view keep their fault-free trunk vectors. Pointers cannot choose them, and the scripted search can only set inputs inside the view.</li>
+    </ol>
+    <p class="col" style="margin-top:14px">The fault head treats the view as a set of tokens. It knows each token's role and distance from the fault, but not which token drives which. The example below is the circuit from the unit tests, with the fault stuck at 0 on <code>n1</code>.</p>
+    <div class="frame" role="img" aria-label="The same view tokens without wiring for S and with wiring for S-W">
+      <svg viewBox="0 0 1160 330" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="aw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head acc" d="M0,0 L10,5 L0,10 z"/></marker>
+          <marker id="af" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="head flt" d="M0,0 L10,5 L0,10 z"/></marker>
+        </defs>
+        <text x="20" y="30" font-weight="600">S: what the fault head is given</text>
+        <text x="20" y="50" class="small">tokens with a role and a hop distance, no edges between them</text>
+        <g>
+          <rect class="box flt" x="20" y="80" width="120" height="50" rx="6"/><text x="80" y="102" text-anchor="middle" class="mono">n1</text><text x="80" y="120" text-anchor="middle" class="small">fault, hop 0</text>
+          <rect class="box" x="160" y="80" width="120" height="50" rx="6"/><text x="220" y="102" text-anchor="middle" class="mono">y</text><text x="220" y="120" text-anchor="middle" class="small">path, hop 1</text>
+          <rect class="box" x="300" y="80" width="120" height="50" rx="6"/><text x="360" y="102" text-anchor="middle" class="mono">n2</text><text x="360" y="120" text-anchor="middle" class="small">side</text>
+          <rect class="box" x="20" y="150" width="120" height="50" rx="6"/><text x="80" y="172" text-anchor="middle" class="mono">a</text><text x="80" y="190" text-anchor="middle" class="small">fanin, hop 1</text>
+          <rect class="box" x="160" y="150" width="120" height="50" rx="6"/><text x="220" y="172" text-anchor="middle" class="mono">b</text><text x="220" y="190" text-anchor="middle" class="small">fanin, hop 1</text>
+          <rect class="box" x="300" y="150" width="120" height="50" rx="6"/><text x="360" y="172" text-anchor="middle" class="mono">c</text><text x="360" y="190" text-anchor="middle" class="small">fanin of a side</text>
+          <rect class="box" x="440" y="150" width="120" height="50" rx="6"/><text x="500" y="172" text-anchor="middle" class="mono">d</text><text x="500" y="190" text-anchor="middle" class="small">fanin of a side</text>
+        </g>
+        <text x="20" y="240" class="small">It has to guess that n2 must be 0. Nothing tells it that n2 and the fault</text>
+        <text x="20" y="258" class="small">meet at the same OR gate, where 0 is the value that lets the fault through.</text>
+
+        <line x1="590" y1="20" x2="590" y2="310" style="stroke: var(--line)" stroke-width="1"/>
+
+        <text x="620" y="30" font-weight="600">S-W: the same tokens with the view's wires</text>
+        <text x="620" y="50" class="small">A's sweep runs forward from the fault and back from y over these edges</text>
+        <rect class="box" x="620" y="80" width="70" height="40" rx="6"/><text x="655" y="105" text-anchor="middle" class="mono">a</text>
+        <rect class="box" x="620" y="130" width="70" height="40" rx="6"/><text x="655" y="155" text-anchor="middle" class="mono">b</text>
+        <rect class="box" x="620" y="200" width="70" height="40" rx="6"/><text x="655" y="225" text-anchor="middle" class="mono">c</text>
+        <rect class="box" x="620" y="250" width="70" height="40" rx="6"/><text x="655" y="275" text-anchor="middle" class="mono">d</text>
+        <rect class="box flt" x="760" y="100" width="120" height="50" rx="6"/><text x="820" y="122" text-anchor="middle" class="mono">AND → n1</text><text x="820" y="140" text-anchor="middle" class="small" style="fill: var(--fault)">stuck at 0</text>
+        <rect class="box" x="760" y="220" width="120" height="50" rx="6"/><text x="820" y="242" text-anchor="middle" class="mono">AND → n2</text><text x="820" y="260" text-anchor="middle" class="small">must be 0</text>
+        <rect class="box acc" x="960" y="160" width="120" height="50" rx="6"/><text x="1020" y="182" text-anchor="middle" class="mono">OR → y</text><text x="1020" y="200" text-anchor="middle" class="small">observe here</text>
+        <path class="wire acc" d="M690 100 C725 100 725 118 758 118" marker-end="url(#aw)"/>
+        <path class="wire acc" d="M690 150 C725 150 725 134 758 134" marker-end="url(#aw)"/>
+        <path class="wire acc" d="M690 220 C725 220 725 238 758 238" marker-end="url(#aw)"/>
+        <path class="wire acc" d="M690 270 C725 270 725 254 758 254" marker-end="url(#aw)"/>
+        <path class="wire flt" d="M880 125 C920 125 920 176 958 176" marker-end="url(#af)"/>
+        <path class="wire acc" d="M880 245 C920 245 920 194 958 194" marker-end="url(#aw)"/>
+        <text x="620" y="316" class="small">To detect sa0 on n1: a = b = 1 sets n1 to 1, and c or d = 0 holds n2 at 0 so the OR passes the difference to y.</text>
+      </svg>
+    </div>
+    <p class="col" style="margin-top:14px">S-W gathers the view's nodes and only the edges whose two ends lie inside the view, so the extra work depends on the view size and never on the circuit size. Its output, added to the trunk vector, goes into the unchanged fault head. Four arms train at view caps 256, 128, 64 and 32, which shows how much detection falls when the view has to leave parts of the circuit out.</p>
+  </section>
+
+  <section>
+    <h2>The query former</h2>
+    <p class="col">Sixteen queries, four for each of four roles: <code>gist</code>, <code>care</code>, <code>path</code> and <code>obs</code>. Each query starts from its role and slot embedding plus the fault site's node vector and the stuck value, each role through its own projection, so the queries differ from fault to fault. Six layers of self-attention among the queries alternate with cross-attention from the queries to the node vectors. Under S and S-W the queries attend only to view tokens. Three regularizers (variance, covariance and decorrelation within a graph) keep the sixteen queries from collapsing into one.</p>
+  </section>
+
+  <section>
+    <h2>Every head</h2>
+    <p class="col">The training loss is the plain sum of the nine Stage B losses. Only the care and value heads reach the scripted search.</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Head</th><th>Reads</th><th>Predicts</th><th>Loss</th><th>Used after training</th></tr></thead>
+        <tbody>
+          <tr><td><strong>care</strong> pointer</td><td>care queries against every input node</td><td>how often TetraMAX's patterns for this fault set each input (care frequency)</td><td><code>care</code>, soft binary cross-entropy</td><td><span class="pill yes">search</span> sets inputs at 0.5 or more</td></tr>
+          <tr><td><strong>value</strong></td><td>each input node with a summary of the care queries</td><td>how often that input is 1 when it is set</td><td><code>value</code>, cross-entropy weighted by care</td><td><span class="pill yes">search</span> picks the values, retries flip the least sure</td></tr>
+          <tr><td><strong>obs</strong> pointer</td><td>obs queries against every output node</td><td>which outputs see the fault effect</td><td><code>obs</code>, soft binary cross-entropy</td><td><span class="pill part">text hint</span> the "observe at" line for Granite</td></tr>
+          <tr><td><strong>path</strong> pointer</td><td>path queries against every gate</td><td>which gates carry the fault effect (from <code>fault_propagation_gates</code>)</td><td><code>path</code>, soft binary cross-entropy</td><td><span class="pill no">training only</span></td></tr>
+          <tr><td><strong>sp</strong></td><td>every node vector</td><td>signal probability of the net each node drives</td><td><code>sp</code>, mean squared error</td><td><span class="pill no">training only</span></td></tr>
+          <tr><td>anti-collapse</td><td>all 16 queries</td><td>nothing, it is a regularizer</td><td><code>anti_collapse</code></td><td><span class="pill no">training only</span></td></tr>
+          <tr><td><strong>GTC</strong> text contrastive</td><td>gist queries and ModernBERT's embedding of the problem's fact text</td><td>which text in the batch belongs to which graph</td><td><code>gtc</code>, contrastive cross-entropy</td><td><span class="pill no">training only</span></td></tr>
+          <tr><td><strong>GTM</strong> text matching</td><td>gist queries with one text</td><td>whether that text matches, against the hardest wrong text in the batch</td><td><code>gtm</code>, binary cross-entropy</td><td><span class="pill no">training only</span></td></tr>
+          <tr><td><strong>GTG</strong> text generation</td><td>all 16 queries, through a 2-layer causal decoder</td><td>the fact text, token by token</td><td><code>gtg</code>, next-token cross-entropy</td><td><span class="pill no">training only</span></td></tr>
+          <tr><td>Stage A heads (3)</td><td>every node vector</td><td>per pattern: propagation gates, backtrack gates, nets where good and faulty values differ</td><td>weighted binary cross-entropy, Stage A only</td><td><span class="pill no">dropped</span> before Stage B</td></tr>
+          <tr><td>S fault head</td><td>view tokens</td><td>nothing, it is part of the encoder</td><td>none of its own</td><td><span class="pill fault">encoder</span> in every run of S</td></tr>
+          <tr><td>S-W wiring sweep</td><td>view tokens and the edges inside the view</td><td>nothing, it is part of the encoder</td><td>none of its own</td><td><span class="pill fault">encoder</span> in every run of S-W</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="meta" style="margin-top:8px">The fact text names only ports: "Fault sa0 n1. Set a=1, b=1. 2 of 4 inputs are free. Observed at y." The text heads shape the queries during training, but the scripted search never reads text. Training fine-tunes ModernBERT but the checkpoints do not save it, so GTC and GTM cannot be run on new examples. GTG can, because it reads only the queries.</p>
+  </section>
+
+  <section>
+    <h2>The scripted search</h2>
+    <p class="meta" style="margin:0 0 10px">Called "the decoder" before 2026-11-20. It is about 20 lines of fixed rules, not a neural network, and it has no weights.</p>
+    <ol class="steps">
+      <li>Every input with care probability 0.5 or more is set to its predicted value. Every other input is left as x.</li>
+      <li>That pattern is attempt 1. "Detected on first call" means attempt 1 detects the fault.</li>
+      <li>Attempts 2 to 16 each make one change, least sure first: flip a value whose probability is near 0.5, or set an input the model left out but gave some care probability.</li>
+      <li>The fast simulator checks each attempt. It agrees with TetraMAX on 4,392 of 4,392 checks.</li>
+    </ol>
+  </section>
+
+  <section id="transformers">
+    <h2>Which transformer is where</h2>
+    <p class="col">Four different transformers appear on this page. Only ModernBERT is pretrained, and it is used during training only.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Part</th><th>What it is</th><th>Used in</th><th>Weights</th><th>At inference</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Fault head</strong></td><td>2-layer transformer encoder, 4 heads, width 256, over the view tokens</td><td>S and S-W only</td><td>From scratch, with the graph model</td><td><span class="pill yes">yes</span></td></tr>
+        <tr><td><strong>Query former</strong></td><td>16 learned queries, 6 layers, 8 heads, width 512, cross-attention to the node vectors every second layer</td><td>Every model (G, A, A2, S, S-W, r3s)</td><td>From scratch, with the graph model</td><td><span class="pill yes">yes</span></td></tr>
+        <tr><td><strong>GTG</strong></td><td>2-layer causal decoder that writes the fact sentence from the queries. It borrows ModernBERT's tokenizer (its word list), not its weights</td><td>Every model</td><td>From scratch</td><td><span class="pill no">training only</span></td></tr>
+        <tr><td><strong>ModernBERT-base</strong></td><td>Pretrained text encoder, 22 layers, width 768 (answerdotai/ModernBERT-base). Reads the fact sentence so GTC and GTM can compare it with the queries</td><td>Every model, training only</td><td>Pretrained, fine-tuned at lr 1e-5, not saved</td><td><span class="pill no">never</span></td></tr>
+      </tbody>
+    </table></div>
+    <p class="meta" style="margin-top:8px">So the small transformer in S and S-W is the fault head, not ModernBERT. ModernBERT never sees the circuit. It only turns the training sentence into a vector.</p>
+  </section>
+
+  <section id="examples">
+    <h2>Two examples, every output</h2>
+    <p class="col">Model A (the sweep encoder) on two of the 603 held-out v5 rows. The model gets only the netlist and the fault. Everything after the netlist is what the model and the scripted search produce, with TetraMAX's answer beside it.</p>
+
+    <div class="example">
+      <h3>Example 1: eq2_sop_amisha, fault sa0 n5 (net n5 stuck at 0)</h3>
+      <div class="label">Input</div>
+      <pre class="code">module eq2_sop_amisha ( a_amisha, b_amisha, aeqb_amisha );
+input [1:0] a_amisha;  input [1:0] b_amisha;  output aeqb_amisha;
+INVxp33   U5 ( .A(b_amisha[1]), .Y(n6) );
+NOR2xp33  U6 ( .A(a_amisha[0]), .B(b_amisha[1]), .Y(n5) );
+OAI22xp33 U7 ( .A1(n6), .A2(a_amisha[1]), .B1(n5), .B2(b_amisha[0]), .Y(n4) );
+AOI221xp5 U8 ( .A1(n6), .A2(a_amisha[1]), .B1(b_amisha[0]), .B2(n5), .C(n4), .Y(aeqb_amisha) );</pre>
+      <div class="label">Care and value heads (what the scripted search uses)</div>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Input</th><th class="num">care</th><th class="num">P(1)</th><th>Model sets</th><th>TetraMAX, 2 patterns</th></tr></thead>
+        <tbody>
+          <tr><td>a_amisha[0]</td><td class="num">1.00</td><td class="num">0.00</td><td>0</td><td>set in both, 0 in both</td></tr>
+          <tr><td>a_amisha[1]</td><td class="num">0.97</td><td class="num">0.30</td><td>0</td><td>set in both, 0 in both</td></tr>
+          <tr><td>b_amisha[0]</td><td class="num">0.99</td><td class="num">0.45</td><td>0</td><td>set in both, 0 in one and 1 in the other</td></tr>
+          <tr><td>b_amisha[1]</td><td class="num">1.00</td><td class="num">0.02</td><td>0</td><td>set in both, 0 in both</td></tr>
+        </tbody>
+      </table></div>
+      <p><strong>Path head:</strong> U6 1.00, U8 1.00, U7 0.99, U5 0.00 (TetraMAX: U6 and U8 in both patterns, U7 in one). <strong>Observe head:</strong> aeqb_amisha 1.00.</p>
+      <div class="label">Text head GTG, generated from the queries</div>
+      <div class="quote"><span class="bad">Fault sa0 n4. Set a[0]=0, a[1]=0, a[2]=0, a[3]=0, b[0]=0, b[1]=0. 0 of 5 inputs are free. Observed at f.</span> Difficulty easy.</div>
+      <div class="label">Sentence it was trained to write</div>
+      <div class="quote">Fault sa0 n5. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.</div>
+      <div class="label">Hint text Granite reads (a template over the heads, not GTG)</div>
+      <div class="quote">a_amisha[0]=0 a_amisha[1]=0? b_amisha[0]=0? b_amisha[1]=0 // observe at: aeqb_amisha</div>
+      <div class="label">Scripted search and simulator</div>
+      <p>Attempt 1: a_amisha=00, b_amisha=00, <span class="good">detected</span>.</p>
+    </div>
+
+    <div class="example" style="margin-top:16px">
+      <h3>Example 2: player_button_handler_21, fault sa1 n7 (net n7 stuck at 1)</h3>
+      <div class="label">Input</div>
+      <pre class="code">module player_button_handler_21 ( player_button, out );   input [4:0] player_button;  output [2:0] out;
+NOR2xp33  U11 ( .A(pb[3]), .B(pb[4]), .Y(n7) );
+OAI21xp33 U12 ( .A1(pb[1]), .A2(pb[2]), .B(n7), .Y(n6) );
+AOI211xp5 U13 ( .A1(pb[1]), .A2(pb[2]), .B(pb[0]), .C(n6), .Y(out[1]) );
+OR4x1     U14 ( .A(pb[1]), .B(pb[0]), .C(pb[2]), .D(n7), .Y(n8) );
+AOI21xp33 U15 ( .A1(pb[3]), .A2(pb[4]), .B(n8), .Y(out[2]) );
+MAJIxp5   U16 ( .A(pb[4]), .B(pb[2]), .C(pb[0]), .Y(n9) );
+OAI31xp33 U17 ( .A1(pb[4]), .A2(pb[2]), .A3(pb[0]), .B(n9), .Y(n10) );
+NOR3xp33  U18 ( .A(pb[1]), .B(pb[3]), .C(n10), .Y(out[0]) );        (pb = player_button)</pre>
+      <div class="label">Care and value heads</div>
+      <div class="tablewrap"><table>
+        <thead><tr><th>Input</th><th class="num">care</th><th class="num">P(1)</th><th>Model sets</th><th>TetraMAX, 4 patterns</th></tr></thead>
+        <tbody>
+          <tr><td>player_button[0]</td><td class="num">0.99</td><td class="num">0.02</td><td>0</td><td>0 in all</td></tr>
+          <tr><td>player_button[1]</td><td class="num">0.99</td><td class="num">0.37</td><td>0</td><td>1 in a quarter</td></tr>
+          <tr><td>player_button[2]</td><td class="num">0.99</td><td class="num">0.31</td><td>0</td><td>1 in a quarter</td></tr>
+          <tr><td>player_button[3]</td><td class="num">1.00</td><td class="num">0.58</td><td>1</td><td>1 in half</td></tr>
+          <tr><td>player_button[4]</td><td class="num">0.99</td><td class="num">0.54</td><td>1</td><td>1 in half</td></tr>
+        </tbody>
+      </table></div>
+      <p><strong>Path head:</strong> U11 1.00, then U12, U15, U13, U14 at 0.95 to 0.99 (TetraMAX: U11 in all patterns, the others in half). <strong>Observe head:</strong> out[2] 0.98, out[1] 0.96, out[0] 0.00.</p>
+      <div class="label">Text head GTG, generated from the queries</div>
+      <div class="quote"><span class="bad">Fault sa1 n11. Set a[0]=1, a[1]=1, a[2]=1, a[3]=1. 0 of 4 inputs are free. Observed at y[0].</span> Difficulty easy.</div>
+      <div class="label">Sentence it was trained to write</div>
+      <div class="quote">Fault sa1 n7. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1], out[2]. Difficulty easy.</div>
+      <div class="label">Hint text Granite reads</div>
+      <div class="quote">player_button[0]=0 player_button[1]=0? player_button[2]=0? player_button[3]=1? player_button[4]=1? // observe at: out[1] out[2]</div>
+      <div class="label">Scripted search and simulator</div>
+      <p>Attempt 1: 0 0 0 1 1, <span class="bad">not detected</span>. Attempt 2 flips player_button[4]: 0 0 0 1 0, <span class="good">detected</span>.</p>
+      <p class="col">Why attempt 1 failed: TetraMAX sets player_button[3] and player_button[4] to 1 in half of its patterns each. The model learned those halves (0.58 and 0.54), and rounding both up gives a pattern that does not detect the fault. A probability per input cannot say "one of these two, not both".</p>
+    </div>
+
+    <h3>What the three text heads give</h3>
+    <ul class="plain">
+      <li><strong>GTG writes a sentence.</strong> It gets the form right and invents the names (n4, a[0], f). Net names are not part of what the graph model sees, so it can only guess common ones. Token match with the sentence it was trained on: 84% and 68%, mostly the fixed words. Training loss per token fell from 11.1 to 0.22.</li>
+      <li><strong>GTC and GTM give scores, not text:</strong> how well a sentence fits the graph, used to align the queries with ModernBERT's text vectors. They need that fine-tuned ModernBERT, which was not saved, so they cannot be scored on these examples. At the end of training, on batches of 64: GTC loss 0.04 (chance 4.16), GTM 0.10 (chance 0.69).</li>
+    </ul>
+
+    <h3>Two ways to hand the graph to Granite</h3>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Way</th><th>What Granite gets</th><th class="num">First call, v5</th></tr></thead>
+      <tbody>
+        <tr><td>Text</td><td>The hint line, written by a template from the care, value and observe heads</td><td class="num">66.7%</td></tr>
+        <tr><td>Latent</td><td>The 16 query vectors, projected into Granite's embedding space</td><td class="num">49.9% alone, 65.8% with the hint</td></tr>
+        <tr><td>No LLM</td><td>The scripted search on the same heads</td><td class="num">73.1%</td></tr>
+      </tbody>
+    </table></div>
+    <p class="meta" style="margin-top:8px">603 v5 rows, Granite at step 40, graph side from r3s, measured 2026-11-16 and 11-17 (model A with the scripted search reaches 79.4%). The latent way does carry the graph: with the graph vectors set to zero, latent alone falls from 51.2% to 10.0% on 201 rows. But it adds nothing on top of the text hint, and both trail the scripted search that reads the heads directly.</p>
+
+    <details style="margin-top:12px">
+      <summary>Every exported number for both examples (JSON, also at runs/examples/examples_A.json in libatpgllm_size-wiring). Its GTC and GTM scores use stock ModernBERT and mean nothing.</summary>
+      <pre class="code" id="export-json">{
+ "checkpoint": "/proj/trela/christos/transformers_atpg/libatpgllm_sweep-encoder/runs/sweep_encoder/A/best.pt",
+ "note": "GTC and GTM use the stock ModernBERT-base: the fine-tuned text encoder was never saved.",
+ "examples": [
+  {
+   "row": 248,
+   "circuit": "eq2_sop_amisha",
+   "fault": "sa0 n5",
+   "difficulty": "medium",
+   "netlist": "module eq2_sop_amisha ( a_amisha, b_amisha, aeqb_amisha );\ninput [1:0] a_amisha;\ninput [1:0] b_amisha;\noutput aeqb_amisha;\nwire   n4, n5, n6;\nINVxp33_ASAP7_75t_R U5 ( .A(b_amisha[1]), .Y(n6) );\nNOR2xp33_ASAP7_75t_R U6 ( .A(a_amisha[0]), .B(b_amisha[1]), .Y(n5) );\nOAI22xp33_ASAP7_75t_R U7 ( .A1(n6), .A2(a_amisha[1]), .B1(n5), .B2(\nb_amisha[0]), .Y(n4) );\nAOI221xp5_ASAP7_75t_R U8 ( .A1(n6), .A2(a_amisha[1]), .B1(b_amisha[0]), .B2(\nn5), .C(n4), .Y(aeqb_amisha) );\nendmodule",
+   "tetramax_patterns": 2,
+   "tetramax_example_pattern": {
+    "a_amisha[0]": 0,
+    "a_amisha[1]": 0,
+    "b_amisha[0]": 1,
+    "b_amisha[1]": 0
+   },
+   "label_fact_text": "Fault sa0 n5. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.",
+   "inputs": [
+    {
+     "input": "a_amisha[0]",
+     "care": 0.999,
+     "value_1": 0.003,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    },
+    {
+     "input": "a_amisha[1]",
+     "care": 0.965,
+     "value_1": 0.303,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    },
+    {
+     "input": "b_amisha[0]",
+     "care": 0.991,
+     "value_1": 0.452,
+     "label_care": 1.0,
+     "label_value_1": 0.5
+    },
+    {
+     "input": "b_amisha[1]",
+     "care": 0.999,
+     "value_1": 0.024,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    }
+   ],
+   "gates_by_path_score": [
+    {
+     "gate": "U6",
+     "path": 1.0,
+     "label_path": 1.0
+    },
+    {
+     "gate": "U8",
+     "path": 0.999,
+     "label_path": 1.0
+    },
+    {
+     "gate": "U7",
+     "path": 0.989,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U5",
+     "path": 0.0,
+     "label_path": 0.0
+    }
+   ],
+   "outputs": [
+    {
+     "output": "aeqb_amisha",
+     "observed": 0.996,
+     "label_observed": 1.0
+    }
+   ],
+   "gtg_generated": "Fault sa0 n4. Set a[0]=0, a[1]=0, a[2]=0, a[3]=0, b[0]=0, b[1]=0. 0 of 5 inputs are free. Observed at f. Difficulty easy.",
+   "gtg_token_accuracy_on_label": 0.836,
+   "text_heads": [
+    {
+     "sentence": "Fault sa0 n5. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.",
+     "is_label": true,
+     "gtc_pick_probability": 0.128,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 a_amisha[1]. Set a_amisha[0]=1, a_amisha[1]=1, b_amisha[0]=1, b_amisha[1]=1. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.116,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 b_amisha[1]. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.122,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 aeqb_amisha. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.14,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 n6. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.132,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 a_amisha[0]. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.122,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 a_amisha[1]. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.114,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 b_amisha[0]. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.125,
+     "gtm_match_probability": 0.0
+    }
+   ],
+   "hint_text_for_granite": "a_amisha[0]=0 a_amisha[1]=0? b_amisha[0]=0? b_amisha[1]=0\n// observe at: aeqb_amisha",
+   "scripted_search_attempts": [
+    {
+     "attempt": 1,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 0
+     },
+     "detected": true
+    },
+    {
+     "attempt": 2,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 1,
+      "b_amisha[1]": 0
+     },
+     "detected": true
+    },
+    {
+     "attempt": 3,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 1,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 0
+     },
+     "detected": false
+    },
+    {
+     "attempt": 4,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 1
+     },
+     "detected": false
+    },
+    {
+     "attempt": 5,
+     "pattern": {
+      "a_amisha[0]": 1,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 0
+     },
+     "detected": false
+    }
+   ],
+   "first_detecting_attempt": 1
+  },
+  {
+   "row": 269,
+   "circuit": "player_button_handler_21",
+   "fault": "sa1 n7",
+   "difficulty": "easy",
+   "netlist": "module player_button_handler_21 ( player_button, out );\ninput [4:0] player_button;\noutput [2:0] out;\nwire   n6, n7, n8, n9, n10;\nNOR2xp33_ASAP7_75t_R U11 ( .A(player_button[3]), .B(player_button[4]), .Y(n7) );\nOAI21xp33_ASAP7_75t_R U12 ( .A1(player_button[1]), .A2(player_button[2]),\n.B(n7), .Y(n6) );\nAOI211xp5_ASAP7_75t_R U13 ( .A1(player_button[1]), .A2(player_button[2]),\n.B(player_button[0]), .C(n6), .Y(out[1]) );\nOR4x1_ASAP7_75t_R U14 ( .A(player_button[1]), .B(player_button[0]), .C(\nplayer_button[2]), .D(n7), .Y(n8) );\nAOI21xp33_ASAP7_75t_R U15 ( .A1(player_button[3]), .A2(player_button[4]),\n.B(n8), .Y(out[2]) );\nMAJIxp5_ASAP7_75t_R U16 ( .A(player_button[4]), .B(player_button[2]), .C(\nplayer_button[0]), .Y(n9) );\nOAI31xp33_ASAP7_75t_R U17 ( .A1(player_button[4]), .A2(player_button[2]),\n.A3(player_button[0]), .B(n9), .Y(n10) );\nNOR3xp33_ASAP7_75t_R U18 ( .A(player_button[1]), .B(player_button[3]), .C(\nn10), .Y(out[0]) );\nendmodule",
+   "tetramax_patterns": 4,
+   "tetramax_example_pattern": {
+    "player_button[0]": 0,
+    "player_button[1]": 0,
+    "player_button[2]": 1,
+    "player_button[3]": 1,
+    "player_button[4]": 0
+   },
+   "label_fact_text": "Fault sa1 n7. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1], out[2]. Difficulty easy.",
+   "inputs": [
+    {
+     "input": "player_button[0]",
+     "care": 0.987,
+     "value_1": 0.024,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    },
+    {
+     "input": "player_button[1]",
+     "care": 0.989,
+     "value_1": 0.37,
+     "label_care": 1.0,
+     "label_value_1": 0.25
+    },
+    {
+     "input": "player_button[2]",
+     "care": 0.988,
+     "value_1": 0.311,
+     "label_care": 1.0,
+     "label_value_1": 0.25
+    },
+    {
+     "input": "player_button[3]",
+     "care": 0.995,
+     "value_1": 0.578,
+     "label_care": 1.0,
+     "label_value_1": 0.5
+    },
+    {
+     "input": "player_button[4]",
+     "care": 0.991,
+     "value_1": 0.544,
+     "label_care": 1.0,
+     "label_value_1": 0.5
+    }
+   ],
+   "gates_by_path_score": [
+    {
+     "gate": "U11",
+     "path": 1.0,
+     "label_path": 1.0
+    },
+    {
+     "gate": "U12",
+     "path": 0.989,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U15",
+     "path": 0.988,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U13",
+     "path": 0.974,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U14",
+     "path": 0.953,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U17",
+     "path": 0.002,
+     "label_path": 0.0
+    },
+    {
+     "gate": "U16",
+     "path": 0.001,
+     "label_path": 0.0
+    },
+    {
+     "gate": "U18",
+     "path": 0.0,
+     "label_path": 0.0
+    }
+   ],
+   "outputs": [
+    {
+     "output": "out[0]",
+     "observed": 0.001,
+     "label_observed": 0.0
+    },
+    {
+     "output": "out[1]",
+     "observed": 0.955,
+     "label_observed": 0.5
+    },
+    {
+     "output": "out[2]",
+     "observed": 0.978,
+     "label_observed": 0.5
+    }
+   ],
+   "gtg_generated": "Fault sa1 n11. Set a[0]=1, a[1]=1, a[2]=1, a[3]=1. 0 of 4 inputs are free. Observed at y[0]. Difficulty easy.",
+   "gtg_token_accuracy_on_label": 0.681,
+   "text_heads": [
+    {
+     "sentence": "Fault sa1 n7. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1], out[2]. Difficulty easy.",
+     "is_label": true,
+     "gtc_pick_probability": 0.137,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 player_button[3]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=0. 0 of 5 inputs are free. Observed at out[0], out[2]. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.11,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 player_button[4]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=1. 0 of 5 inputs are free. Observed at out[0], out[2]. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.108,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 out[0]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[0]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.11,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 out[1]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[1]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.121,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 out[2]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[2]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.118,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 n6. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.164,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 player_button[0]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[0]. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.132,
+     "gtm_match_probability": 0.0
+    }
+   ],
+   "hint_text_for_granite": "player_button[0]=0 player_button[1]=0? player_button[2]=0? player_button[3]=1? player_button[4]=1?\n// observe at: out[1] out[2]",
+   "scripted_search_attempts": [
+    {
+     "attempt": 1,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": false
+    },
+    {
+     "attempt": 2,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 0
+     },
+     "detected": true
+    },
+    {
+     "attempt": 3,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 0,
+      "player_button[4]": 1
+     },
+     "detected": true
+    },
+    {
+     "attempt": 4,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 1,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": true
+    },
+    {
+     "attempt": 5,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 1,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": true
+    },
+    {
+     "attempt": 6,
+     "pattern": {
+      "player_button[0]": 1,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": false
+    }
+   ],
+   "first_detecting_attempt": 2
+  }
+ ]
+}</pre>
+    </details>
+  </section>
+
+  <section>
+    <h2>How each part scales</h2>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th></th><th>Work per circuit</th><th>Work per fault</th><th>Full fault list (about 2 faults per net)</th></tr></thead>
+        <tbody>
+          <tr><td>G, A, A2</td><td>none</td><td>a pass over the whole circuit</td><td>grows with the square of the gate count</td></tr>
+          <tr><td>S, S-W</td><td>one fault-free sweep</td><td>at most 324 tokens</td><td>grows linearly</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3>What gets hard at thousands of gates</h3>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Problem</th><th>Applies to</th><th>How it is being measured</th></tr></thead>
+        <tbody>
+          <tr><td>The view truncates. Fault windows in circuits over 10k gates hold a median of 1,562 nets, the 256 net view holds their core</td><td>S, S-W</td><td>S-W at caps 128, 64 and 32 on v5, and the cap 256 model evaluated at those caps</td></tr>
+          <tr><td>The model has never trained on a truncated view, since v5 circuits stop at 267 gates</td><td>S, S-W</td><td>the same cap runs</td></tr>
+          <tr><td>The cost per fault grows with the circuit, the features are divided by circuit size, and the GIN sees 6 hops</td><td>G, A, A2</td><td>the ITC'99 test set</td></tr>
+          <tr><td>No labelled circuits larger than v5</td><td>every model</td><td>the ITC'99 test set, 21 to 225k gates, full scan and combinational versions, in preparation</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Detection so far</h2>
+    <p class="col">First call on the 603 held-out v5 rows. "Stage A then B" means the encoder was first pretrained on the propagation, backtrack and discrepancy heads.</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th>Encoder</th><th class="num">From scratch</th><th class="num">Stage A then B</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>r3s (GIN)</td><td class="num">73.1%</td><td class="num">not rerun</td><td>longer history, including v4 data</td></tr>
+          <tr><td>G (GIN)</td><td class="num">70.3%</td><td class="num">70.8%</td><td>30,000 steps 72.3%, 12 layers 70.1%, 18 layers 69.2%</td></tr>
+          <tr class="best"><td>A (sweep)</td><td class="num">79.4%</td><td class="num">79.6%</td><td>9 points over the GIN either way</td></tr>
+          <tr><td>A2</td><td class="num">76.9%</td><td class="num">78.6%</td><td>ties A after Stage A</td></tr>
+          <tr><td>S (bounded view)</td><td class="num">60.4%</td><td class="num">58.9%</td><td>Stage A heads as good as the others</td></tr>
+          <tr><td>S-W</td><td class="num">training</td><td class="num">not planned</td><td>caps 256, 128, 64, 32 since 2026-11-19</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Where it lives in the code</h2>
+    <ul class="plain">
+      <li>Encoders: <code>atpgllm/graph/dag_gin.py</code> (G), <code>atpgllm/graph/sweep_encoder.py</code> (A, A2), <code>atpgllm/graph/size_encoder.py</code> (S, S-W)</li>
+      <li>S's view and fault head: <code>atpgllm/graph/size/fovea.py</code>, <code>size/problem_view.py</code>, <code>size/fault_head.py</code></li>
+      <li>Query former, pointer and value heads, text generator: <code>atpgllm/graph/retest_qformer.py</code></li>
+      <li>Losses and training: <code>atpgllm/graph/scripts/train_retest.py</code>. Stage A: <code>atpgllm/graph/pretrain.py</code> and <code>scripts/train_stage_a.py</code></li>
+      <li>Hints and scripted search: <code>atpgllm/graph/scripts/retest_hints.py</code>, <code>scripts/eval/hint_arms_eval.py</code></li>
+      <li>Designs: <code>docs/superpowers/specs/2026-11-17-sweep-encoder-design.md</code>, <code>2026-11-18-size-arm-design.md</code>, <code>2026-11-19-size-wiring-design.md</code></li>
+    </ul>
+  </section>
+
+  <footer>Results and runs are logged in the Notion Results and Experiment runs databases. The lineage of every trained graph model is on the Notion page "Graph model lineage".</footer>
+</main>

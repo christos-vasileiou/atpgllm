@@ -1,0 +1,420 @@
+{
+ "checkpoint": "/proj/trela/christos/transformers_atpg/libatpgllm_sweep-encoder/runs/sweep_encoder/A/best.pt",
+ "note": "GTC and GTM use the stock ModernBERT-base: the fine-tuned text encoder was never saved.",
+ "examples": [
+  {
+   "row": 248,
+   "circuit": "eq2_sop_amisha",
+   "fault": "sa0 n5",
+   "difficulty": "medium",
+   "netlist": "module eq2_sop_amisha ( a_amisha, b_amisha, aeqb_amisha );\ninput [1:0] a_amisha;\ninput [1:0] b_amisha;\noutput aeqb_amisha;\nwire   n4, n5, n6;\nINVxp33_ASAP7_75t_R U5 ( .A(b_amisha[1]), .Y(n6) );\nNOR2xp33_ASAP7_75t_R U6 ( .A(a_amisha[0]), .B(b_amisha[1]), .Y(n5) );\nOAI22xp33_ASAP7_75t_R U7 ( .A1(n6), .A2(a_amisha[1]), .B1(n5), .B2(\nb_amisha[0]), .Y(n4) );\nAOI221xp5_ASAP7_75t_R U8 ( .A1(n6), .A2(a_amisha[1]), .B1(b_amisha[0]), .B2(\nn5), .C(n4), .Y(aeqb_amisha) );\nendmodule",
+   "tetramax_patterns": 2,
+   "tetramax_example_pattern": {
+    "a_amisha[0]": 0,
+    "a_amisha[1]": 0,
+    "b_amisha[0]": 1,
+    "b_amisha[1]": 0
+   },
+   "label_fact_text": "Fault sa0 n5. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.",
+   "inputs": [
+    {
+     "input": "a_amisha[0]",
+     "care": 0.999,
+     "value_1": 0.003,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    },
+    {
+     "input": "a_amisha[1]",
+     "care": 0.965,
+     "value_1": 0.303,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    },
+    {
+     "input": "b_amisha[0]",
+     "care": 0.991,
+     "value_1": 0.452,
+     "label_care": 1.0,
+     "label_value_1": 0.5
+    },
+    {
+     "input": "b_amisha[1]",
+     "care": 0.999,
+     "value_1": 0.024,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    }
+   ],
+   "gates_by_path_score": [
+    {
+     "gate": "U6",
+     "path": 1.0,
+     "label_path": 1.0
+    },
+    {
+     "gate": "U8",
+     "path": 0.999,
+     "label_path": 1.0
+    },
+    {
+     "gate": "U7",
+     "path": 0.989,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U5",
+     "path": 0.0,
+     "label_path": 0.0
+    }
+   ],
+   "outputs": [
+    {
+     "output": "aeqb_amisha",
+     "observed": 0.996,
+     "label_observed": 1.0
+    }
+   ],
+   "gtg_generated": "Fault sa0 n4. Set a[0]=0, a[1]=0, a[2]=0, a[3]=0, b[0]=0, b[1]=0. 0 of 5 inputs are free. Observed at f. Difficulty easy.",
+   "gtg_token_accuracy_on_label": 0.836,
+   "text_heads": [
+    {
+     "sentence": "Fault sa0 n5. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.",
+     "is_label": true,
+     "gtc_pick_probability": 0.128,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 a_amisha[1]. Set a_amisha[0]=1, a_amisha[1]=1, b_amisha[0]=1, b_amisha[1]=1. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.116,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 b_amisha[1]. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.122,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 aeqb_amisha. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.14,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 n6. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.132,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 a_amisha[0]. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.122,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 a_amisha[1]. Set a_amisha[0]=1, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.114,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 b_amisha[0]. Set a_amisha[0]=0, a_amisha[1]=0, b_amisha[0]=1, b_amisha[1]=0. 0 of 4 inputs are free. Observed at aeqb_amisha. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.125,
+     "gtm_match_probability": 0.0
+    }
+   ],
+   "hint_text_for_granite": "a_amisha[0]=0 a_amisha[1]=0? b_amisha[0]=0? b_amisha[1]=0\n// observe at: aeqb_amisha",
+   "scripted_search_attempts": [
+    {
+     "attempt": 1,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 0
+     },
+     "detected": true
+    },
+    {
+     "attempt": 2,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 1,
+      "b_amisha[1]": 0
+     },
+     "detected": true
+    },
+    {
+     "attempt": 3,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 1,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 0
+     },
+     "detected": false
+    },
+    {
+     "attempt": 4,
+     "pattern": {
+      "a_amisha[0]": 0,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 1
+     },
+     "detected": false
+    },
+    {
+     "attempt": 5,
+     "pattern": {
+      "a_amisha[0]": 1,
+      "a_amisha[1]": 0,
+      "b_amisha[0]": 0,
+      "b_amisha[1]": 0
+     },
+     "detected": false
+    }
+   ],
+   "first_detecting_attempt": 1
+  },
+  {
+   "row": 269,
+   "circuit": "player_button_handler_21",
+   "fault": "sa1 n7",
+   "difficulty": "easy",
+   "netlist": "module player_button_handler_21 ( player_button, out );\ninput [4:0] player_button;\noutput [2:0] out;\nwire   n6, n7, n8, n9, n10;\nNOR2xp33_ASAP7_75t_R U11 ( .A(player_button[3]), .B(player_button[4]), .Y(n7) );\nOAI21xp33_ASAP7_75t_R U12 ( .A1(player_button[1]), .A2(player_button[2]),\n.B(n7), .Y(n6) );\nAOI211xp5_ASAP7_75t_R U13 ( .A1(player_button[1]), .A2(player_button[2]),\n.B(player_button[0]), .C(n6), .Y(out[1]) );\nOR4x1_ASAP7_75t_R U14 ( .A(player_button[1]), .B(player_button[0]), .C(\nplayer_button[2]), .D(n7), .Y(n8) );\nAOI21xp33_ASAP7_75t_R U15 ( .A1(player_button[3]), .A2(player_button[4]),\n.B(n8), .Y(out[2]) );\nMAJIxp5_ASAP7_75t_R U16 ( .A(player_button[4]), .B(player_button[2]), .C(\nplayer_button[0]), .Y(n9) );\nOAI31xp33_ASAP7_75t_R U17 ( .A1(player_button[4]), .A2(player_button[2]),\n.A3(player_button[0]), .B(n9), .Y(n10) );\nNOR3xp33_ASAP7_75t_R U18 ( .A(player_button[1]), .B(player_button[3]), .C(\nn10), .Y(out[0]) );\nendmodule",
+   "tetramax_patterns": 4,
+   "tetramax_example_pattern": {
+    "player_button[0]": 0,
+    "player_button[1]": 0,
+    "player_button[2]": 1,
+    "player_button[3]": 1,
+    "player_button[4]": 0
+   },
+   "label_fact_text": "Fault sa1 n7. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1], out[2]. Difficulty easy.",
+   "inputs": [
+    {
+     "input": "player_button[0]",
+     "care": 0.987,
+     "value_1": 0.024,
+     "label_care": 1.0,
+     "label_value_1": 0.0
+    },
+    {
+     "input": "player_button[1]",
+     "care": 0.989,
+     "value_1": 0.37,
+     "label_care": 1.0,
+     "label_value_1": 0.25
+    },
+    {
+     "input": "player_button[2]",
+     "care": 0.988,
+     "value_1": 0.311,
+     "label_care": 1.0,
+     "label_value_1": 0.25
+    },
+    {
+     "input": "player_button[3]",
+     "care": 0.995,
+     "value_1": 0.578,
+     "label_care": 1.0,
+     "label_value_1": 0.5
+    },
+    {
+     "input": "player_button[4]",
+     "care": 0.991,
+     "value_1": 0.544,
+     "label_care": 1.0,
+     "label_value_1": 0.5
+    }
+   ],
+   "gates_by_path_score": [
+    {
+     "gate": "U11",
+     "path": 1.0,
+     "label_path": 1.0
+    },
+    {
+     "gate": "U12",
+     "path": 0.989,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U15",
+     "path": 0.988,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U13",
+     "path": 0.974,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U14",
+     "path": 0.953,
+     "label_path": 0.5
+    },
+    {
+     "gate": "U17",
+     "path": 0.002,
+     "label_path": 0.0
+    },
+    {
+     "gate": "U16",
+     "path": 0.001,
+     "label_path": 0.0
+    },
+    {
+     "gate": "U18",
+     "path": 0.0,
+     "label_path": 0.0
+    }
+   ],
+   "outputs": [
+    {
+     "output": "out[0]",
+     "observed": 0.001,
+     "label_observed": 0.0
+    },
+    {
+     "output": "out[1]",
+     "observed": 0.955,
+     "label_observed": 0.5
+    },
+    {
+     "output": "out[2]",
+     "observed": 0.978,
+     "label_observed": 0.5
+    }
+   ],
+   "gtg_generated": "Fault sa1 n11. Set a[0]=1, a[1]=1, a[2]=1, a[3]=1. 0 of 4 inputs are free. Observed at y[0]. Difficulty easy.",
+   "gtg_token_accuracy_on_label": 0.681,
+   "text_heads": [
+    {
+     "sentence": "Fault sa1 n7. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1], out[2]. Difficulty easy.",
+     "is_label": true,
+     "gtc_pick_probability": 0.137,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 player_button[3]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=0. 0 of 5 inputs are free. Observed at out[0], out[2]. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.11,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 player_button[4]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=1. 0 of 5 inputs are free. Observed at out[0], out[2]. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.108,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 out[0]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[0]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.11,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 out[1]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[1]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.121,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 out[2]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[2]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.118,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa0 n6. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=1, player_button[4]=1. 0 of 5 inputs are free. Observed at out[1]. Difficulty easy.",
+     "is_label": false,
+     "gtc_pick_probability": 0.164,
+     "gtm_match_probability": 0.0
+    },
+    {
+     "sentence": "Fault sa1 player_button[0]. Set player_button[0]=0, player_button[1]=0, player_button[2]=0, player_button[3]=0, player_button[4]=0. 0 of 5 inputs are free. Observed at out[0]. Difficulty medium.",
+     "is_label": false,
+     "gtc_pick_probability": 0.132,
+     "gtm_match_probability": 0.0
+    }
+   ],
+   "hint_text_for_granite": "player_button[0]=0 player_button[1]=0? player_button[2]=0? player_button[3]=1? player_button[4]=1?\n// observe at: out[1] out[2]",
+   "scripted_search_attempts": [
+    {
+     "attempt": 1,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": false
+    },
+    {
+     "attempt": 2,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 0
+     },
+     "detected": true
+    },
+    {
+     "attempt": 3,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 0,
+      "player_button[4]": 1
+     },
+     "detected": true
+    },
+    {
+     "attempt": 4,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 1,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": true
+    },
+    {
+     "attempt": 5,
+     "pattern": {
+      "player_button[0]": 0,
+      "player_button[1]": 0,
+      "player_button[2]": 1,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": true
+    },
+    {
+     "attempt": 6,
+     "pattern": {
+      "player_button[0]": 1,
+      "player_button[1]": 0,
+      "player_button[2]": 0,
+      "player_button[3]": 1,
+      "player_button[4]": 1
+     },
+     "detected": false
+    }
+   ],
+   "first_detecting_attempt": 2
+  }
+ ]
+}

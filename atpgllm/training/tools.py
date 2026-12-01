@@ -81,9 +81,58 @@ def _require_bit_mapping(name, vector):
         raise ValueError(f"{name} has non-binary values for nets {bad[:5]}")
 
 
+def tool_view() -> str:
+    """What the tool returns to the model: ``FAULT_SIM_TOOL_VIEW`` (default
+    ``full``, the whole Good/Bad table; ``po_fault``: primary outputs and the
+    fault site, see :mod:`atpgllm.training.tool_feedback`). A model must be
+    trained and rolled out with the same view."""
+    return os.environ.get('FAULT_SIM_TOOL_VIEW', 'full')
+
+
+def observation(snapshot, fault, view=None, outputs=None) -> str:
+    """The model's view of a simulator table (fast or TetraMAX frame).
+    ``outputs``: the primary outputs in declared order (default: as the table
+    lists them)."""
+    from atpgllm.training.tool_feedback import shown_snapshot
+    table = snapshot[['Good Machine', 'Bad Machine']].to_json()
+    if outputs is None:
+        outputs = list(snapshot.index[snapshot['POs'].astype(bool)]) if 'POs' in snapshot else []
+    return shown_snapshot(table, fault, list(outputs), view or tool_view())
+
+
+def simulation_model(netlist):
+    """The parsed netlist the configured simulator (``FAULT_SIM_BACKEND``) takes."""
+    if resolve_fault_sim_runner().__name__ == 'tetramax_fault_sim':
+        return prepare_netlist(netlist)
+    from atpgllm.training.reward_function_factory import RewardFunctionFactory as RF
+    return prepare_netlist(netlist, _gates(), RF.DECL_RE, RF.NAME_RE)
+
+
+def _gates():
+    with resolve_sim_config_path().open(encoding='utf-8') as f:
+        return json.load(f)
+
+
+def run_fault_simulation(input_vector, output_vector, fault, netlist=None, *,
+                         model=None, doc_id=None, cancel=None):
+    """The tool's simulation: the configured simulator's Good/Bad table for one
+    vector (an ``error`` column when it rejects the request). Pass ``model``
+    from :func:`simulation_model` to reuse a parsed netlist."""
+    runner = resolve_fault_sim_runner()
+    model = model if model is not None else simulation_model(netlist)
+    if runner.__name__ == 'tetramax_fault_sim':
+        return runner(input_vector, output_vector, fault, model, cancel=cancel)
+    return runner(input_vector, output_vector, fault, model, _gates(), module_name=doc_id)
+
+
 async def fault_simulation_tool_handler(input_vector, output_vector, fault, doc_id, netlist,
-                                        expected_doc_id=None, expected_fault=None, cancel=None) -> str:
+                                        expected_doc_id=None, expected_fault=None, cancel=None,
+                                        view=None) -> str:
     """Execute off the event loop; cancellation waits for supervised cleanup."""
+    if not isinstance(fault, str):
+        raise TypeError("fault must be a string such as 'sa0 <net>'")
+    if not isinstance(doc_id, str):
+        raise TypeError("doc_id must be the netlist's doc_id string")
     if expected_doc_id is not None and str(doc_id) != str(expected_doc_id):
         raise ValueError("Tool document does not match the authoritative problem")
     if expected_fault is not None and fault.strip() != expected_fault.strip():
@@ -99,23 +148,15 @@ async def fault_simulation_tool_handler(input_vector, output_vector, fault, doc_
                 fill_dont_cares(output_vector, list(getattr(model, 'output_nets', None) or [])))
 
     def execute():
-        runner = resolve_fault_sim_runner()
-        if runner.__name__ == 'tetramax_fault_sim':
-            model = prepare_netlist(netlist)
-            inputs, outputs = filled(model)
-            snapshot = runner(inputs, outputs, fault, model, cancel=cancelled)
-        else:
-            from atpgllm.training.reward_function_factory import RewardFunctionFactory as RF
-            with resolve_sim_config_path().open(encoding='utf-8') as f:
-                gates = json.load(f)
-            model = prepare_netlist(netlist, gates, RF.DECL_RE, RF.NAME_RE)
-            inputs, outputs = filled(model)
-            snapshot = runner(inputs, outputs, fault, model, gates, module_name=doc_id)
+        model = simulation_model(netlist)
+        inputs, outputs = filled(model)
+        snapshot = run_fault_simulation(inputs, outputs, fault, model=model,
+                                        doc_id=doc_id, cancel=cancelled)
         if 'error' in snapshot.columns:
             # The simulator rejected the request (malformed vector, unknown net):
             # a model error, labelled like every other rejected call.
             return f"Tool execution failed: {snapshot.loc[0, 'error']}"
-        return snapshot[['Good Machine', 'Bad Machine']].to_json()
+        return observation(snapshot, fault, view, outputs=model.output_nets)
     task = asyncio.create_task(asyncio.to_thread(execute))
     try:
         return await asyncio.shield(task)
@@ -160,6 +201,13 @@ def tool_deadline_s():
     return acquire_timeout_s() + per_run_timeout_s() + 20
 
 
+class ToolContext(dict):
+    """The problem a tool call is checked and run against (``netlist``,
+    ``expected_doc_id``, ``expected_fault``, optionally ``view``), given by
+    the caller instead of parsed from the prompt; graph-conditioned prompts
+    carry no netlist."""
+
+
 def _execute_tool(item, functions, cancelled):
     call, prompt = item
     try:
@@ -172,7 +220,7 @@ def _execute_tool(item, functions, cancelled):
         if not isinstance(args, dict) or set(args) != {'input_vector','output_vector','fault','doc_id'}:
             raise ValueError('Tool arguments must match the fault_simulation_tool schema')
         args = dict(args)
-        args.update(ToolHelper.context(prompt))
+        args.update(prompt if isinstance(prompt, ToolContext) else ToolHelper.context(prompt))
         if name == 'fault_simulation_tool':
             args['cancel'] = cancelled
         fn = functions[name]

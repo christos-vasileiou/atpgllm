@@ -26,6 +26,7 @@ in :class:`atpgllm.training.conversation.ConversationExample`. A legacy
 """
 
 import copy
+import collections
 import hashlib
 import json
 import os
@@ -43,7 +44,9 @@ from torch_geometric.data import Batch, Data
 from .fault_context import attach_atpg_context
 from .gate_features import GateAttributeVocab
 from .netlist_parser import (
-    parse_verilog_to_graph,
+    GraphRejected,
+    ParsedNetlistGraph,
+    parse_netlist,
     parse_verilog_to_pyg,
     parsed_to_pyg,
 )
@@ -261,30 +264,77 @@ def make_text_caption(
 # ---------------------------------------------------------------------
 
 
-def record_to_pyg(
-    record: Dict[str, Any],
-    gate_funcs: Dict[str, Dict[str, str]],
-    vocab: GateAttributeVocab,
-    min_nodes: int = 1,
-) -> Optional[Data]:
-    """Parse a dataset record's ``netlist`` to a PyG ``Data``.
-
-    Returns ``None`` if the netlist field is missing, empty, or parses
-    to fewer than ``min_nodes`` gates (degenerate).
-    """
+def _netlist_text(record: Dict[str, Any]) -> str:
     netlist = record.get("netlist")
     # ``ConversationExample.from_record`` rewrites the netlist field
     # in-place into ``{"doc_id": ..., "netlist": "..."}`` after rendering.
     # Handle both forms so this helper is order-independent.
     if isinstance(netlist, dict):
         netlist = netlist.get("netlist")
+    return netlist or ""
+
+
+# Fault-independent graph per circuit; datasets repeat each circuit across
+# many fault records, and the simulator-backed parse dominates load time.
+_GRAPH_CACHE: "collections.OrderedDict[tuple, Any]" = collections.OrderedDict()
+# v4 plus v5 train is 4,782 circuits: keep all of them, a miss re-runs the simulator parse.
+_GRAPH_CACHE_SIZE = 8192
+
+
+def _circuit_graph(
+    netlist: str,
+    gate_funcs: Dict[str, Dict[str, str]],
+    vocab: GateAttributeVocab,
+    chain_table: str = "",
+) -> Tuple[ParsedNetlistGraph, Data]:
+    """``chain_table`` is a v5 row's ``scan_chain``: it orders the state bits
+    of a scan netlist and is part of the cache key."""
+    text = netlist if not chain_table else netlist + "\0" + chain_table
+    key = (id(gate_funcs), id(vocab), hashlib.sha256(text.encode("utf-8")).hexdigest())
+    cached = _GRAPH_CACHE.get(key)
+    if cached is None:
+        try:
+            parsed = parse_netlist(netlist, gate_funcs, chain_table)
+            cached = (parsed, parsed_to_pyg(parsed, vocab=vocab))
+        except GraphRejected as exc:
+            cached = exc
+        _GRAPH_CACHE[key] = cached
+        if len(_GRAPH_CACHE) > _GRAPH_CACHE_SIZE:
+            _GRAPH_CACHE.popitem(last=False)
+    else:
+        _GRAPH_CACHE.move_to_end(key)
+    if isinstance(cached, GraphRejected):
+        raise cached
+    return cached
+
+
+def record_to_pyg(
+    record: Dict[str, Any],
+    gate_funcs: Dict[str, Dict[str, str]],
+    vocab: GateAttributeVocab,
+    min_nodes: int = 1,
+    rejections: Optional[collections.Counter] = None,
+    discrepancy_definite: bool = False,
+) -> Optional[Data]:
+    """Parse a dataset record's ``netlist`` and ``fault`` to a PyG ``Data``.
+
+    Returns ``None`` if the netlist field is missing or empty, the graph has
+    fewer than ``min_nodes`` nodes, or the record is rejected by the graph
+    schema (:class:`GraphRejected`); rejection reasons are counted in
+    ``rejections``. Other errors propagate.
+    """
+    netlist = _netlist_text(record)
     if not netlist:
         return None
     try:
-        parsed = parse_verilog_to_graph(netlist, gate_funcs)
-        data = parsed_to_pyg(parsed, vocab=vocab)
-        attach_atpg_context(data, parsed, gate_funcs, record)
-    except Exception:
+        parsed, base = _circuit_graph(
+            netlist, gate_funcs, vocab, str(record.get("scan_chain") or "")
+        )
+        data = base.clone()
+        attach_atpg_context(data, parsed, gate_funcs, record, discrepancy_definite=discrepancy_definite)
+    except GraphRejected as exc:
+        if rejections is not None:
+            rejections[exc.reason] += 1
         return None
     if data.num_nodes < min_nodes:
         return None
@@ -294,6 +344,15 @@ def record_to_pyg(
 # ---------------------------------------------------------------------
 # Target-fault graph pretraining dataset
 # ---------------------------------------------------------------------
+
+
+def has_pretraining_labels(graph: Data) -> bool:
+    """True when at least one Stage-A head has labels for this graph."""
+    return (
+        bool(graph.has_propagation_labels.item())
+        or bool(graph.has_backtrack_labels.item())
+        or bool(graph.has_discrepancy_labels.item())
+    )
 
 
 class ASAP7GraphPretrainDataset(IterableDataset):
@@ -312,21 +371,20 @@ class ASAP7GraphPretrainDataset(IterableDataset):
         self.gate_funcs = gate_funcs
         self.vocab = vocab
         self.skip_invalid = skip_invalid
+        self.rejections: collections.Counter = collections.Counter()
 
     def __iter__(self) -> Iterator[Data]:
         for record in self.hf_stream:
-            graph = record_to_pyg(record, self.gate_funcs, self.vocab)
+            graph = record_to_pyg(
+                record, self.gate_funcs, self.vocab, rejections=self.rejections
+            )
             if graph is None:
                 if self.skip_invalid:
                     continue
                 raise ValueError(
                     f"Failed to parse record: module={record.get('module_name')}"
                 )
-            if not (
-                bool(graph.has_propagation_labels.item())
-                or bool(graph.has_backtrack_labels.item())
-                or bool(graph.has_discrepancy_labels.item())
-            ):
+            if not has_pretraining_labels(graph):
                 if self.skip_invalid:
                     continue
                 raise ValueError("Record has no graph-pretraining labels.")
@@ -372,6 +430,15 @@ class ASAP7GraphTextDataset(IterableDataset):
     tests_dir : Path, optional
         Override for the ``libatpgllm/tests`` directory containing
         ``conversation.py`` (used for placeholder rendering).
+    shard_by_worker : bool
+        Give each DataLoader worker every n-th record. Needed when
+        ``hf_stream`` is a plain iterable, which every worker would
+        otherwise read in full; leave False for a HF streaming dataset,
+        which shards itself.
+
+    Rejected records are counted by reason in ``rejections``. Each example
+    also carries ``circuit`` (``circuit_id``, else a netlist hash) and
+    ``difficulty`` for grouped evaluation.
     """
 
     def __init__(
@@ -385,6 +452,7 @@ class ASAP7GraphTextDataset(IterableDataset):
         caption_words: int = 4096,
         skip_invalid: bool = True,
         tests_dir: Optional[Path] = None,
+        shard_by_worker: bool = False,
     ) -> None:
         super().__init__()
         self.hf_stream = hf_stream
@@ -396,10 +464,20 @@ class ASAP7GraphTextDataset(IterableDataset):
         self.caption_words = caption_words
         self.skip_invalid = skip_invalid
         self.tests_dir = tests_dir
+        self.shard_by_worker = shard_by_worker
+        self.rejections: collections.Counter = collections.Counter()
 
     def __iter__(self) -> Iterator[Dict[str, Any]]:
-        for record in self.hf_stream:
-            data = record_to_pyg(record, self.gate_funcs, self.vocab)
+        worker = torch.utils.data.get_worker_info() if self.shard_by_worker else None
+        for index, record in enumerate(self.hf_stream):
+            if worker is not None and index % worker.num_workers != worker.id:
+                continue
+            circuit = record.get("circuit_id") or hashlib.sha256(
+                _netlist_text(record).encode("utf-8")
+            ).hexdigest()[:16]
+            data = record_to_pyg(
+                record, self.gate_funcs, self.vocab, rejections=self.rejections
+            )
             if data is None:
                 if self.skip_invalid:
                     continue
@@ -432,6 +510,8 @@ class ASAP7GraphTextDataset(IterableDataset):
                 "answer_content": rendered.answer,
                 "module_name": rendered.module_name,
                 "fault": rendered.fault,
+                "circuit": circuit,
+                "difficulty": str(record.get("difficulty") or "unknown"),
             }
 
 

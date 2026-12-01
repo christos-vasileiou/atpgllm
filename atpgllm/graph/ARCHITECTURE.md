@@ -28,10 +28,10 @@ Verilog Netlist (text)
         v
 +-----------------------+
 | Netlist Parser        |   netlist_parser.py
-| Regex-based extraction|   Handles escaped names: \add_x_1/n36, \*Logic1*, s7[3]
-| of gate instances,    |   Builds directed edges: driver → sink (DAG)
-| net connections,      |   Computes structural features (Kahn's algorithm)
-| I/O declarations      |
+| Fault simulator's own |   Nodes: gates + <PI>/<PO>/<ASSIGN>/<CONST*>
+| parse (OptimizedNet-  |   Edges: driver pin → sink pin, one per reading pin
+| list); rejects what   |   Computes structural features (Kahn's algorithm)
+| it cannot represent   |
 +----------+------------+
            |
            v
@@ -50,7 +50,7 @@ Verilog Netlist (text)
 | Encoder (nn.Module)   |
 |                       |
 | A learned embeddings  |   [N, A] int → [N, A*d_attr] embedded
-| + structure + fault   |   [N, 9] float (depth, degree, target)
+| + structure + fault   |   [N, 10] float (depth, degree, port, target)
 | → MLP fusion          |   → [N, 256] initial node embedding
 +-----------+-----------+
             |
@@ -101,11 +101,11 @@ A monolithic embedding table (one vector per cell name) would:
 
 ### Solution: Attribute Decomposition
 
-Each cell can be decomposed into eight categorical/binary attributes. The
-checkpointed production contract currently enables the four entries in
-`ATTRIBUTE_NAMES`: `logic_family`, `input_count`, `is_sequential`, and
-`num_outputs`. Changing this ordered list intentionally changes the vocabulary
-fingerprint and invalidates incompatible checkpoints.
+Each cell can be decomposed into nine categorical/binary attributes. The
+checkpointed production contract (vocab schema v2) enables the five entries in
+`ATTRIBUTE_NAMES`: `logic_family`, `input_count`, `is_sequential`,
+`num_outputs`, and `function_id`. Changing this ordered list intentionally
+changes the vocabulary fingerprint and invalidates incompatible checkpoints.
 
 | # | Attribute             | Classes | Examples                              | Why it matters for ATPG             |
 |---|-----------------------|---------|---------------------------------------|-------------------------------------|
@@ -117,11 +117,14 @@ fingerprint and invalidates incompatible checkpoints.
 | 5 | `num_outputs`         | 3       | 1 (most), 2 (FA: carry+sum), special  | Multi-output gates create coupled fault effects |
 | 6 | `tristate`            | 3       | UNKNOWN / True / False                | Placeholder for future PDKs with tristate buffers |
 | 7 | `is_clock_related`    | 3       | UNKNOWN / ICG,CKINVDC / normal        | Clock gates require special ATPG handling (launch/capture) |
+| 8 | `function_id`         | library | one per distinct Boolean function     | The other attributes alone merge MAJ with MAJI and AO211 with AO22; drive variants still share an id |
 
-Every enabled attribute has an explicit index-0 UNKNOWN value. Unknown cell
-types are retained by the parser, using common output-pin names as a
-conservative connectivity fallback. `GateAttributeVocab.to_dict()` serializes
-labels, active ordering, cells, and indices; its SHA-256 fingerprint is checked
+`logic_family` and `function_id` also cover the pseudo-cells `<PI>`, `<PO>`,
+`<CONST0>`, `<CONST1>`, and `<ASSIGN>`. The vocabulary additionally holds the
+pin-name list used for edge roles. Every enabled attribute has an explicit
+index-0 UNKNOWN value; the parser rejects unknown cells rather than guessing
+their pins. `GateAttributeVocab.to_dict()` serializes labels, function and pin
+lists, active ordering, cells, and indices; its SHA-256 fingerprint is checked
 at every checkpoint transition.
 
 ### Why not monolithic embeddings?
@@ -180,7 +183,7 @@ suffer from:
 
 ### Solution: DAG-native structural features
 
-Four features computed per node in O(N + E) via Kahn's algorithm:
+Five features computed per node in O(N + E) via Kahn's algorithm:
 
 | Feature              | Computation                          | ATPG Meaning                          |
 |----------------------|--------------------------------------|---------------------------------------|
@@ -188,15 +191,15 @@ Four features computed per node in O(N + E) via Kahn's algorithm:
 | `backward_depth`     | Longest path to any PO (normalised 0-1)   | Approximates combinational observability — gates farther from outputs are harder to observe |
 | `log_in_degree`      | log2(1 + fanin count)                | Higher fanin = more inputs to sensitise for fault propagation |
 | `log_out_degree`     | log2(1 + fanout count)               | Higher fanout creates reconvergent structures that complicate ATPG |
+| `port_position`      | Bit index of a `<PI>`/`<PO>` node in the simulator's input/output vector order (normalised 0-1); 0 elsewhere | Ties graph inputs/outputs to vector positions; without it, two circuits that differ only by which input feeds which pin encode identically |
 
-These four features are a continuous relaxation of **SCOAP measures**
+The first four features are a continuous relaxation of **SCOAP measures**
 (Sandia Controllability/Observability Analysis Program), which are the
 foundation of classical ATPG heuristics like PODEM and FAN.
 
 Forward/backward depth uses Kahn's topological sort with longest-path
-relaxation.  Cycles (which shouldn't exist in synthesised combinational logic
-but may appear in feedback paths) are handled gracefully — nodes remaining
-after the topological traversal are assigned max_depth + 1.
+relaxation. Graphs with cycles are rejected (`GraphRejected("cycle")`); the
+schema models combinational logic only.
 
 
 ## Component 3: Node Feature Encoder
@@ -206,7 +209,7 @@ after the topological traversal are assigned max_depth + 1.
 ### Architecture
 
 ```
-gate_attrs [N, A] (int64)          structure [N, 4] + fault [N, 5]
+gate_attrs [N, A] (int64)          structure [N, 5] + fault [N, 5]
      |                                       |
      v                                       |
 A × nn.Embedding(n_classes, d_attr)           |
@@ -340,36 +343,88 @@ the model implicit information about circuit complexity.
 
 **File:** `netlist_parser.py`
 
-Regex-based Verilog structural netlist parser that handles ASAP7 synthesised
-output including:
+The netlist is parsed by the fault simulator's `OptimizedNetlist`
+(`data_preprocessing/fault_sim.py`), so the graph and the simulator agree on
+bus indices (`input [7:4] a` → `a[4]..a[7]`), escaped names, `assign`
+pass-throughs, `*Logic0*`/`*Logic1*` constants, and multi-output cells.
 
-| Net Name Pattern       | Example                | How it's handled                          |
-|------------------------|------------------------|-------------------------------------------|
-| Simple wire            | `n35`                  | Matched by `\w+`                          |
-| Bus indexing           | `s7[3]`, `out1[1]`     | Brackets pass through `[^)]+?`            |
-| Escaped identifier     | `\add_x_1/n36`         | Matched by `\\[^\s]+` (backslash + non-whitespace) |
-| Escaped bus            | `\y[80]`               | Same escaped pattern                      |
-| Logic constant         | `\*Logic1*`            | Detected by LOGIC_VALUE regex, converted to `"1"` |
-| Multi-line connections | `.CI(\n\add_x_1/n39 )` | `[\s\S]+?` in gate pattern spans newlines |
+Nodes are gate instances plus pseudo-cells: one `<PI>`/`<PO>` per port bit in
+simulator (vector) order, one `<ASSIGN>` per `assign` (a fault on an alias net
+affects only that alias's readers, as in the simulator), and `<CONST0>`/
+`<CONST1>` sources. Each net has exactly one driver; every reading pin gets its
+own edge.
+
+Netlists that cannot be represented faithfully raise `GraphRejected` with a
+reason: `unknown_cell`, `sequential_cell`, `duplicate_instance`,
+`unsupported_declaration`, `unsupported_assign` (non-alias `assign`),
+`unconnected_pin`, `multi_driven_net`, `undriven_net`, `cycle`; and per record
+`vector_port_mismatch` (the record's `input_vector` bits are not the netlist's
+inputs in order, i.e. the record describes another circuit), `fault_unparsable`
+or `fault_net_unknown`. `record_to_pyg` returns `None` for
+rejected records and counts reasons; other errors propagate. Fault-independent
+graphs are cached per netlist hash.
+
+### Full-scan sequential netlists (dataset v5)
+
+`parse_netlist` reads both kinds of circuit. A netlist with flops and a scan
+chain (`test_si` and `test_so` ports) goes through `parse_scan_to_graph`, which
+builds the graph of one capture cycle on the cut view that the dataset and the
+simulator already use (`data_preprocessing/scan_view.py`, branch seq-v5 or
+later, reached through `DATA_PREPROCESSING_ROOT`):
+
+- every flop is removed. Its QN net becomes a `<PI>` node (a state input, the
+  value loaded through the chain) and its D net a `<PO>` node (a state output,
+  the value captured and shifted out). The clock, `test_si`, `test_se` and
+  `test_so` leave the graph, since the scan procedure drives them.
+- `<PI>` nodes come first and in the order of the row's `input_vector`:
+  primary inputs, then QN nets in scan chain order. The chain order comes from
+  the row's `scan_chain` column, because a flop stitched through a mux has no
+  scan-in pin to trace. Outputs are primary outputs, then D nets. Flops that
+  capture the same net share one node, and a D net that is also a primary
+  output keeps one node.
+- the graph stays a DAG. Which state output feeds which state input is a side
+  table: `state_pair_index [2, F]` (row 0 the D side, row 1 the QN side) with
+  `state_pair_inverted [F]`, plus `state_in_mask` and `state_out_mask`. Message
+  passing never reads the table. `next_state` uses it to turn the outputs of
+  one cycle into the state inputs of the next, so a multi-cycle test is a
+  chain of single-cycle graphs.
+
+State bits are encoded as the ports they act as. A vocabulary built with
+`state_cells=True` (`train_retest --state-cells`) gives them their own bins,
+`<PPI>` and `<PPO>`, which differ from `<PI>` and `<PO>` only in
+`is_sequential`. No table grows and no index moves, so weights trained without
+state cells load unchanged, and `seed_state_rows` starts the new bins as
+copies of the port bins. Stage C takes the vocabulary of the re-test
+checkpoint it loads.
+
+A netlist with flops and no scan chain is still rejected as `sequential_cell`.
+Scan netlists add the reasons `scan_cut_failed`, `chain_table_mismatch` and
+`scan_view_missing`.
 
 The parser produces:
 - `gate_attrs [N, A]` — versioned attribute indices via `GateAttributeVocab`
-- `structural_feats [N, 4]` — depth/degree via `compute_structural_features`
-- `edge_index [2, E]` — directed edges (driver → sink)
+- `structural_feats [N, 5]` — depth/degree/port position via `compute_structural_features`
+- `edge_index [2, E]` — directed edges (driver → sink), one per reading pin
+- `edge_pins [E, 2]` — (driver output pin, sink input pin) vocabulary indices
 - `fault_feats [N, 5]` — target location/direction and stuck-at polarity
+- `fault_edge [E]` — 1.0 on edges carrying the target fault net
+- `gate_node_mask`, `po_node_mask [N]` and `node_names` (instance or port net names)
 - Backward-compatible `x [N, 1]` dummy features
 
 Dataset records additionally carry `propagation_mask`, `backtrack_mask`, and
 `discrepancy_mask` with per-graph validity flags. The discrepancy mask compares
-Good Machine and Bad Machine values on each gate's output nets. These tensors
-supervise encoder pretraining only.
+Good Machine and Bad Machine values on each node's driven nets. These tensors
+supervise encoder pretraining only: propagation/backtrack are scored on gate
+nodes, discrepancy on every node that drives a net.
 
 
 ## Shape Contracts
 
 - Graph batch: PyG `Batch` with `gate_attrs [N,A]`,
-  `structural_feats [N,4]`, optional `fault_feats [N,5]`,
-  `edge_index [2,E]`, and `batch [N]`.
+  `structural_feats [N,5]`, optional `fault_feats [N,5]`,
+  `edge_index [2,E]`, `edge_pins [E,2]`, optional `fault_edge [E]`, and
+  `batch [N]`. The DAG-GIN layers are GINE convolutions whose messages add
+  the edge-role embedding.
 - DAG encoder: `node_embs [N,d_g]`, `graph_embs [B,4*d_g]`.
 - Q-Former: densifies nodes with a valid-node mask and returns
   `query_embs [B,Q,d_q]`; padded nodes are masked in cross-attention.
@@ -427,12 +482,42 @@ Run from `libatpgllm/` after activating the project environment.
 ### Stage A — target-conditioned DAG encoder pretraining
 
 ```bash
+activate && python -m atpgllm.graph.scripts.search_graph_pipeline prepare-split \
+  --config scripts/train/configs/hpo_graph_pipeline.yaml \
+  --output runs/graph_splits/asap7-language-of-test-v2.json
 activate && python -m atpgllm.graph.scripts.train_graph_encoder \
   --dataset chrivasileiou/asap7-language-of-test-v2 \
+  --split-manifest runs/graph_splits/asap7-language-of-test-v2.json \
   --output-dir runs/graph_pretrain
 ```
 
-The netlist and target fault are inputs. Three node heads supervise fault
+For `asap7-language-of-test-v3`, whose splits are already circuit- and
+structure-disjoint, use the dataset's own validation split instead of a
+manifest (`scripts/train/configs/graph_pretrain_v3.conf`):
+
+```bash
+bash scripts/train/run_graph_roadmap.sh scripts/train/configs/graph_pretrain_v3.conf
+```
+
+v3 stores rows grouped by circuit, and one circuit holds 33.5% of train
+(revision `907bcb1`). `--load parquet` (`circuit_sampling.py`) reads only
+`circuit_id` from the split's cached parquet files, picks at most
+`--max-rows-per-circuit` random rows per circuit, loads just those rows (one
+netlist copy per circuit), and shuffles them globally each epoch. It avoids
+both a streaming buffer, which cannot mix circuit-sized runs, and the
+uncompressed Arrow cache (about 18 GB per revision). `--revision` pins the
+dataset commit.
+
+Training never reads validation circuits. The validation set holds up to
+`--eval-graphs-per-bucket` graphs per circuit-size bucket (<=50, 51-200,
+>200 gates), at most `--eval-faults-per-design` faults per circuit
+(`stage_a_eval.py`). Every `--eval-every` steps it reports per-head AP/IoU
+overall, per size bucket and per difficulty label, plus each head's AP lift
+over a label-free structural rule (the fault's downstream cone for
+propagation and discrepancy, its fan-in for backtrack; written once to
+`rule_baseline.json`). Metrics go to `metrics.jsonl`; the checkpoint with the
+best size-balanced score (mean over buckets with at least 20 graphs) is kept
+as `graph_pretrain_best.pt`. The netlist and target fault are inputs. Three node heads supervise fault
 propagation, ATPG backtracking, and Good/Bad Machine discrepancy masks. The
 checkpoint exports the DAG encoder; auxiliary heads do not cross into the LLM.
 
@@ -450,6 +535,22 @@ with GTC, GTM, and GTG. `--graph-policy` is `frozen`, `last_layer`, or `full`.
 The default freezes the Stage-A encoder. Precomputed per-design descriptions
 avoid contradictory captions for one circuit.
 
+On v3, `--load parquet` samples training rows per circuit as in Stage A, and
+`--eval-split validation` scores held-out (graph, caption) pairs at step 0 and
+every `--eval-every` steps (`metrics.jsonl`). The held-out set keeps one pair
+per (circuit, fault), since v3 repeats each fault once per test pattern with
+the same graph, and up to `--eval-faults-per-circuit` faults per circuit.
+Besides recall and MRR over all pairs it reports `circuit_r1` (the top match
+is from the right circuit) and `within_circuit_r1` (among one circuit's
+faults, the right fault comes first; chance `within_circuit_chance_r1`).
+`--graph-init random` builds the same encoder with random weights: the
+control for whether Stage-A pretraining helps
+(`graph_alignment_v3_pretrained.conf` vs `graph_alignment_v3_random.conf`).
+Frozen encoders stay in eval mode while training, so BatchNorm statistics do
+not drift. With `--freeze-text`, checkpoints leave out the text encoder, which
+reloads from `--text-model`; Stage C reads only the graph encoder and
+Q-Former.
+
 ### Stage C — graph-conditioned QLoRA SFT
 
 ```bash
@@ -463,7 +564,30 @@ The rendered prompt replaces the duplicated Verilog body with a stable
 the graph prefix. The target fault remains in user text and graph features.
 Answer-only labels preserve the current conversation target. `full` jointly
 updates the DAG encoder, Q-Former, LM projector, and LoRA adapter; `qformer`,
-`last_layer`, and `frozen` provide explicit ablations.
+`last_layer`, and `frozen` provide explicit ablations. The pretrained encoder
+and Q-Former learn at `--graph-lr`; the new projector learns at `--lr` with
+the adapters.
+
+By default (`--tool-format`) examples are chats with the fault-simulation tool,
+rendered by the LM's chat template with the tool schema: the model reasons,
+calls the tool, reads the simulator's Good/Bad Machine table, and reports.
+Labels cover only assistant turns that are training targets; prompts and tool
+responses are context. `--retry-fraction` (0.3) of the examples first show a
+real failed call: the dataset pattern with one to three inputs flipped,
+simulated and kept only if it misses the fault
+(`atpgllm/training/tool_trajectories.py`). That call is context. The model is
+trained on the next turn: read from the snapshot why the pattern missed (the
+fault net already holds the stuck-at value, or the difference stops before
+every output), call the tool again with the fixed pattern, and name the
+outputs where the machines differ (`atpgllm/training/tool_feedback.py`). The
+conversation builder's default output is unchanged; these trajectories are
+opt-in (`failed_attempt=`, `interpret_results=`).
+
+`--eval-split` reports held-out loss on single-call and retry examples
+separately. `--probe-examples` decodes on held-out circuits and simulates the
+model's calls: `first_try_detects` (from the prompt alone) and
+`recovery_detects` (after a real failed call and its negative result).
+Config: `scripts/train/configs/multimodal_sft_v3.conf`.
 
 ### Stage D — graph-conditioned QLoRA GRPO
 
@@ -473,6 +597,22 @@ activate && python scripts/train/multimodal_training.py --method grpo \
   --sft-ckpt runs/multimodal_sft/multimodal_sft_final.pt \
   --output-dir runs/multimodal_grpo --graph-policy full
 ```
+
+Rollouts are multi-turn (`atpgllm/multimodal/tool_rollout.py`): the model
+writes a turn; a fault-simulation call in it is executed by the shared handler
+(`atpgllm/training/tools.py`, so the fast simulator or TetraMAX via
+`resolve_fault_sim_runner()`), with the netlist, doc_id and fault taken from
+the record because the prompt carries the graph instead; the answer is
+appended in the chat template's tool format and the model continues, up to
+`--max-tool-calls`. Errors in model-written arguments come back as tool
+messages; simulator infrastructure failures stop the run. Only the model's
+own tokens are trained. The rendering matches Stage C's SFT token for token
+(`tests/unit/test_tool_rollout.py`). The reward fully simulates the vector of
+the final turn (reports in earlier turns are renamed so they are not scored);
+advantages are GDPO by default (`--advantage grpo` for scalar). `--tool-view`
+must match the SFT model's and is checked against its checkpoint. Groups whose
+rollouts score alike are skipped. Config:
+`scripts/train/configs/multimodal_grpo_v3.conf`.
 
 GRPO uses the existing fault-simulation reward factory. A frozen SFT LoRA
 adapter and frozen SFT graph stack form the reference policy; a separate policy
@@ -527,11 +667,12 @@ attribute-order and shape compatibility.
 
 ## Current Limitations
 
-- The parser targets synthesized structural netlists. Unknown cells are
-  retained using conventional output-pin names, but libraries with unusual pin
-  naming need an explicit gate-function entry.
-- Sequential feedback is tolerated by structural-depth fallback, but this is
-  not a scan-chain/timing model.
+- The parser accepts the simulator's subset of synthesized structural
+  Verilog (non-ANSI port declarations, alias/constant `assign` only) and
+  combinational cells from `sim_config.json`; everything else is rejected
+  with a counted reason rather than approximated.
+- Port identity is a normalised bit position, a weak signal on very wide
+  buses; port names are kept in `node_names` but not encoded.
 - Stage-D generation is single-prompt grouped sampling without vLLM, DDP, or
   tool-call continuation. It preserves graph gradients but is slower than the
   text-only TRL/vLLM path.
