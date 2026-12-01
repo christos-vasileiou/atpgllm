@@ -251,6 +251,24 @@ def test_inkling_multimodal_data_assistant_only_loss_and_tool_tokens():
     decoded_block = tok.decode(block, skip_special_tokens=False)
     assert "<|message_tool|>fault_simulation_tool<|content_text|>" in decoded_block
 
+    # transformers 5.25 returns a BatchEncoding (UserDict/Mapping, not a dict subclass) for tokenize=True.
+    from collections import UserDict
+
+    orig_apply = tok.apply_chat_template
+
+    def _batch_encoding_apply(*args, **kwargs):
+        out = orig_apply(*args, **kwargs)
+        if kwargs.get("tokenize"):
+            return UserDict({"input_ids": out, "attention_mask": [1] * len(out)})
+        return out
+
+    tok.apply_chat_template = _batch_encoding_apply
+    ids_be, labels_be = tokenize_tool_conversation(
+        adapted, trainable=[False, False, False, False, True], tokenizer=tok
+    )
+    assert ids_be == ids
+    assert labels_be == labels
+
 
 def test_inkling_graph_both_fusion_hints_and_dual_adapter_gdpo_carryover():
     import scripts.train.multimodal_training as mt

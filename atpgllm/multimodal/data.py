@@ -348,6 +348,7 @@ def graph_position(tokenizer, ids: Sequence[int]) -> int:
 
 
 def _template_ids(tokenizer, messages, *, generation_prompt: bool = False) -> List[int]:
+    from collections.abc import Mapping
     from atpgllm.training.tools import TOOLS
 
     ids = tokenizer.apply_chat_template(
@@ -356,7 +357,7 @@ def _template_ids(tokenizer, messages, *, generation_prompt: bool = False) -> Li
         tokenize=True,
         add_generation_prompt=generation_prompt,
     )
-    return list(ids["input_ids"] if isinstance(ids, dict) else ids)
+    return list(ids["input_ids"] if isinstance(ids, Mapping) else ids)
 
 
 _THINK_OPEN, _THINK_CLOSE = "<think>", "</think>"

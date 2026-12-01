@@ -1467,7 +1467,9 @@ def _wandb_run_identity(output_dir: str, resume_training_state: bool) -> tuple[s
     path = Path(output_dir) / "wandb_run_id"
     if resume_training_state and path.is_file() and path.read_text().strip():
         return path.read_text().strip(), "allow"
-    run_id = wandb.util.generate_id()
+    import secrets
+    gen_id = getattr(getattr(wandb, "util", None), "generate_id", None)
+    run_id = gen_id() if callable(gen_id) else secrets.token_hex(4)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(run_id + "\n")
     return run_id, "allow"
