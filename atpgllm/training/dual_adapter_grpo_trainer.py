@@ -68,6 +68,8 @@ from trl import GRPOTrainer, GRPOConfig
 import copy
 from atpgllm.training.tools import TOOLS, ToolHelper, ToolTrace
 from atpgllm.training.revert_template import (
+    decode_skip_special_tokens,
+    is_inkling_template,
     parse_tool_call as parse_tool_call_text,
     revert_assistant_completion,
     revert_generation_prompt,
@@ -98,6 +100,117 @@ from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from trl.models import unwrap_model_for_generation
 from vllm import SamplingParams
 from vllm.sampling_params import GuidedDecodingParams
+
+def _to_full_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Gather a PyTorch DTensor (FSDP2) onto a local tensor, or detach a regular tensor."""
+    if hasattr(tensor, "full_tensor"):
+        return tensor.full_tensor().detach()
+    return tensor.detach()
+
+
+def export_combined_dual_adapter(
+    model: nn.Module,
+    output_dir: Union[str, Path],
+    adapter_names: Optional[List[str]] = None,
+    *,
+    write_files: bool = True,
+) -> dict[str, Any]:
+    """Combine stacked PEFT LoRA adapters (e.g. ``reference`` + ``policy``) into
+    a single exact equivalent rank-summed LoRA adapter directory.
+
+    For each LoRA module with active adapters ``i = 1..k``,
+    ``B_comb = cat([B_i], dim=1)`` and ``A_comb = cat([s_i * A_i], dim=0)`` with
+    ``lora_alpha = r_comb`` gives ``(alpha / r) * B_comb @ A_comb = sum_i s_i B_i A_i``
+    exactly, with zero merge approximation and FSDP2 ``DTensor`` support.
+    """
+    from safetensors.torch import save_file
+
+    unwrapped = model.module if hasattr(model, "module") else model
+    peft_configs = getattr(unwrapped, "peft_config", {}) or {}
+    if adapter_names is None:
+        adapter_names = [n for n in (REFERENCE_ADAPTER_NAME, POLICY_ADAPTER_NAME) if n in peft_configs]
+        if not adapter_names:
+            adapter_names = list(peft_configs.keys())
+
+    state_dict: dict[str, torch.Tensor] = {}
+    ranks_seen: set[int] = set()
+    target_modules: set[str] = set()
+    base_model_name = None
+    task_type = None
+
+    for name in adapter_names:
+        cfg = peft_configs.get(name)
+        if cfg is not None:
+            if base_model_name is None:
+                base_model_name = getattr(cfg, "base_model_name_or_path", None)
+            if getattr(cfg, "task_type", None):
+                task_type = str(cfg.task_type).split(".")[-1]
+
+    with torch.no_grad():
+        for mod_name, module in unwrapped.named_modules():
+            if not (hasattr(module, "lora_A") and hasattr(module, "lora_B")):
+                continue
+            present = [a for a in adapter_names if a in module.lora_A and a in module.lora_B]
+            if not present:
+                continue
+            a_parts = []
+            b_parts = []
+            for a_name in present:
+                a_w = _to_full_tensor(module.lora_A[a_name].weight).to(torch.bfloat16).cpu()
+                b_w = _to_full_tensor(module.lora_B[a_name].weight).to(torch.bfloat16).cpu()
+                scale = float(module.scaling[a_name])
+                a_parts.append(a_w * scale)
+                b_parts.append(b_w)
+            a_comb = torch.cat(a_parts, dim=0).contiguous()
+            b_comb = torch.cat(b_parts, dim=1).contiguous()
+            ranks_seen.add(int(a_comb.shape[0]))
+            prefix = mod_name if mod_name.startswith("base_model.model.") else f"base_model.model.{mod_name}"
+            state_dict[f"{prefix}.lora_A.weight"] = a_comb
+            state_dict[f"{prefix}.lora_B.weight"] = b_comb
+            target_modules.add(mod_name.split(".")[-1])
+
+    if not state_dict:
+        raise ValueError("No LoRA adapters found to combine")
+
+    r_comb = max(ranks_seen)
+    first_cfg = peft_configs.get(adapter_names[0]) if adapter_names else None
+    cfg_targets = getattr(first_cfg, "target_modules", None) if first_cfg is not None else None
+    if isinstance(cfg_targets, (list, tuple, set)):
+        export_targets = sorted(str(t) for t in cfg_targets)
+    elif isinstance(cfg_targets, str):
+        export_targets = cfg_targets
+    else:
+        export_targets = sorted(target_modules)
+
+    adapter_cfg = {
+        "peft_type": "LORA",
+        "auto_mapping": None,
+        "base_model_name_or_path": base_model_name,
+        "task_type": task_type,
+        "inference_mode": True,
+        "r": r_comb,
+        "lora_alpha": r_comb,
+        "lora_dropout": 0.0,
+        "bias": "none",
+        "target_modules": export_targets,
+    }
+
+    if write_files:
+        out_path = Path(output_dir)
+        tmp_path = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}"
+        if tmp_path.exists():
+            shutil.rmtree(tmp_path)
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        save_file(state_dict, str(tmp_path / "adapter_model.safetensors"))
+        (tmp_path / "adapter_config.json").write_text(
+            json.dumps(adapter_cfg, indent=2), encoding="utf-8"
+        )
+        if out_path.exists():
+            shutil.rmtree(out_path)
+        os.replace(tmp_path, out_path)
+
+    return {"state_dict": state_dict, "adapter_config": adapter_cfg, "r": r_comb}
+
 
 class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRPOTrainer):
     """
@@ -582,31 +695,67 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
     @profiling_decorator
     def _move_model_to_vllm(self):
         """
-        Sync the merged (base + SFT + policy) weights to the vLLM server.
+        Sync the combined (base + SFT + policy) weights to the vLLM server.
 
-        The vLLM server holds the original base-model weights.  After each
-        training step we need to push the updated weights so generation
-        reflects the latest policy.
-
-        Per-layer pipeline:
-          1. Dequantise the 4-bit base weight → bfloat16
-          2. Add ΔW from every active LoRA adapter  (W' = W + B·A·s)
-          3. Map the PEFT parameter name back to the HuggingFace name that
-             vLLM expects (strip "base_model.model." prefix)
-          4. Move the tensor to cuda:0 (the vLLM NCCL communicator lives there)
-          5. Push via vllm_client.update_named_param()
-
-        Biases are skipped — LoRA never touches them and vLLM already has the
-        correct base-model biases.
+        Supports two modes controlled by ``VLLM_SYNC_MODE``:
+        - ``"lora"``: gather only the small ``reference`` and ``policy`` LoRA
+          tensors (FSDP2-safe), combine them into one exact rank-summed adapter
+          on disk, and hot-reload it on the vLLM server via
+          ``/v1/load_lora_adapter`` (keeps NVFP4/MXFP8 base weights on vLLM).
+        - ``"full"`` (default): fold active LoRAs into the base weight in
+          bfloat16 (FSDP2-safe) and push via ``vllm_client.update_named_param``.
         """
-        import inspect
-        
+        import os
+
+        def _full(tensor: torch.Tensor) -> torch.Tensor:
+            return tensor.full_tensor().detach() if hasattr(tensor, "full_tensor") else tensor.detach()
+
+        sync_mode = os.environ.get("VLLM_SYNC_MODE", "full").strip().lower()
+        if sync_mode == "lora":
+            from pathlib import Path
+            import json
+            sync_dir = Path(
+                os.environ.get(
+                    "VLLM_LORA_SYNC_DIR",
+                    str(Path(self.args.output_dir) / "_vllm_lora_sync"),
+                )
+            )
+            lora_name = os.environ.get("VLLM_LORA_ADAPTER_NAME", "atpg_policy")
+            export_combined_dual_adapter(
+                self.model,
+                sync_dir,
+                adapter_names=[self._ref_adapter_name, self._policy_adapter_name],
+                write_files=self.accelerator.is_main_process,
+            )
+            self.accelerator.wait_for_everyone()
+            if self.vllm_mode == "server" and self.accelerator.is_main_process:
+                base_url = getattr(self.vllm_client, "base_url", None) or os.environ.get("VLLM_SERVER_URL", "")
+                if base_url:
+                    import urllib.request
+                    payload = json.dumps({
+                        "lora_name": lora_name,
+                        "lora_path": str(sync_dir),
+                        "load_inplace": True,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{base_url.rstrip('/')}/v1/load_lora_adapter",
+                        data=payload,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        resp.read()
+                if hasattr(self, "vllm_client") and self.vllm_client is not None:
+                    self.vllm_client.reset_prefix_cache()
+            self.accelerator.wait_for_everyone()
+            return
+
         with torch.no_grad():
             for name, module in self.model.named_modules():
                 if hasattr(module, "lora_A") and hasattr(module, "base_layer"):
                     base_layer = module.base_layer
 
-                    # Step 1: dequantise base weight
+                    # Step 1: dequantise base weight (gathering FSDP2 DTensor if needed)
                     if hasattr(base_layer.weight, "quant_state"):
                         import bitsandbytes as bnb
                         merged_weight = bnb.functional.dequantize_4bit(
@@ -614,13 +763,13 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                             base_layer.weight.quant_state
                         ).to(torch.bfloat16)
                     else:
-                        merged_weight = base_layer.weight.data.clone().to(torch.bfloat16)
+                        merged_weight = _full(base_layer.weight).clone().to(torch.bfloat16)
 
                     # Step 2: fold in each active LoRA  (W' = W + Σ B_i · A_i · s_i)
                     for adapter_name in module.active_adapters:
                         if adapter_name in module.lora_A:
-                            lora_A = module.lora_A[adapter_name].weight.to(torch.bfloat16)
-                            lora_B = module.lora_B[adapter_name].weight.to(torch.bfloat16)
+                            lora_A = _full(module.lora_A[adapter_name].weight).to(torch.bfloat16)
+                            lora_B = _full(module.lora_B[adapter_name].weight).to(torch.bfloat16)
                             scaling = module.scaling[adapter_name]
                             merged_weight += (lora_B @ lora_A) * scaling
 
@@ -1039,7 +1188,11 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             # Path 3: Synchronous callable
             else:
                 with profiling_context(self, reward_func_name):
-                    completions = self.processing_class.batch_decode(completion_ids_list, skip_special_tokens=True)
+                    from atpgllm.training.revert_template import decode_skip_special_tokens
+                    completions = self.processing_class.batch_decode(
+                        completion_ids_list,
+                        skip_special_tokens=decode_skip_special_tokens(self.processing_class),
+                    )
                     output_reward_func = reward_func(
                         prompts=prompts, completions=completions, completion_ids=completion_ids_list, **reward_kwargs
                     )
@@ -1089,7 +1242,11 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
 
         # Run all async reward functions concurrently on the daemon event loop
         if async_funcs_info:
-            completions = self.processing_class.batch_decode(completion_ids_list, skip_special_tokens=True)
+            from atpgllm.training.revert_template import decode_skip_special_tokens
+            completions = self.processing_class.batch_decode(
+                completion_ids_list,
+                skip_special_tokens=decode_skip_special_tokens(self.processing_class),
+            )
             async def _invoke_async_reward(index, func, func_name):
                 with profiling_context(self, func_name):
                     output = await func(
@@ -1230,13 +1387,25 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             prompt_ids, completion_ids, logprobs, extra_fields = self._generate_single_turn(prompts)
 
             # ── Step 2: Decode raw token IDs into text / message dicts ──
+            skip_special = decode_skip_special_tokens(self.processing_class)
             if is_conversational({"prompt": prompts[0]}):
-                contents = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
-                completions = [[{"role": "assistant", "content": restore_generation_prefix(
-                    content, self.processing_class, self.chat_template_kwargs
-                )}] for content in contents]
+                contents = self.processing_class.batch_decode(
+                    completion_ids, skip_special_tokens=skip_special
+                )
+                if is_inkling_template(self.processing_class):
+                    completions = [
+                        revert_assistant_completion(content, tokenizer=self.processing_class)
+                        or [{"role": "assistant", "content": content}]
+                        for content in contents
+                    ]
+                else:
+                    completions = [[{"role": "assistant", "content": restore_generation_prefix(
+                        content, self.processing_class, self.chat_template_kwargs
+                    )}] for content in contents]
             else:
-                completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+                completions = self.processing_class.batch_decode(
+                    completion_ids, skip_special_tokens=skip_special
+                )
                 completions = [
                     revert_assistant_completion(
                         completion, tokenizer=self.processing_class
@@ -1384,8 +1553,9 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             and logprobs.  Parse the new completion for further tool calls —
             if found, the loop repeats.
         """
+        skip_special = decode_skip_special_tokens(self.processing_class)
         tool_mask = [[1] * len(ids) for ids in completion_ids]
-        trace = ToolTrace(self.processing_class.batch_decode(completion_ids, skip_special_tokens=True))
+        trace = ToolTrace(self.processing_class.batch_decode(completion_ids, skip_special_tokens=skip_special))
         self._tool_trace = trace.traces
         tool_call_count = 0
         tool_failure_count = 0
@@ -1593,7 +1763,9 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                             logprobs[idx] = logprobs[idx] + [0.0] * post_tool_length
 
                 # 4d. Decode the new model output and check for further tool calls.
-                post_tool_texts = self.processing_class.batch_decode(post_tool_ids, skip_special_tokens=True)
+                post_tool_texts = self.processing_class.batch_decode(
+                    post_tool_ids, skip_special_tokens=skip_special
+                )
                 trace.continued(idxs_with_tool, post_tool_texts)
 
                 for i, idx in enumerate(idxs_with_tool):
@@ -1661,21 +1833,33 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         """
         Parse a tool call from model completion.
 
-        Accepts JSON ``<tool_call>{...}</tool_call>`` and Granite 4.2 XML
-        ``<function=`` / ``<parameter=`` inside ``<tool_call>``.
-
-        Args:
-            completion: Either a string or a list of message dicts (conversational format)
-
-        Returns:
-            Dict with "name" and "arguments" keys if tool call found, None otherwise
+        Accepts structured ``tool_calls`` dicts (e.g. reverted Inkling turns),
+        JSON ``<tool_call>{...}</tool_call>``, Granite 4.2 XML, and Inkling
+        ``<|content_invoke_tool_json|>{...}<|end_message|>``.
         """
+        msg = None
         if isinstance(completion, list):
-            text = completion[-1].get("content", "") if completion else ""
+            msg = completion[-1] if completion else None
+            text = msg.get("content", "") if isinstance(msg, dict) else str(msg or "")
         elif isinstance(completion, dict):
+            msg = completion
             text = completion.get("content", "")
         else:
             text = str(completion)
+
+        if isinstance(msg, dict) and msg.get("tool_calls"):
+            first = msg["tool_calls"][0]
+            fn = first.get("function", {}) if isinstance(first, dict) else {}
+            if isinstance(fn, dict) and fn.get("name"):
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        parsed = json.loads(args)
+                        if isinstance(parsed, dict):
+                            args = parsed
+                    except json.JSONDecodeError:
+                        pass
+                return {"name": fn["name"], "arguments": args if isinstance(args, dict) else {}}
 
         return parse_tool_call_text(text)
     
@@ -2356,58 +2540,54 @@ def load_dual_adapter_checkpoint(
 def load_dual_adapter_model(
     adapter: Path,
     device_map: str = "auto",
+    load_in_4bit: Optional[bool] = None,
 ) -> PeftModel:
     """
-    Load a model with dual adapters (SFT + policy).
-    
-    Parameters
-    ----------
-    adapter : str
-        Path to the SFT/GRPO adapter checkpoint.
-    device_map : str
-        Device map for model loading.
-    
-    Returns
-    -------
-    PeftModel
-        Model with both adapters loaded.
+    Load a model with dual adapters (SFT + policy), supporting both QLoRA and bf16 LoRA
+    for CausalLM and ImageTextToText (e.g. Inkling2Loop) architectures.
     """
-    from transformers import AutoModelForCausalLM, BitsAndBytesConfig
-    import json
-    import os
-    
-    # Load adapter config to get base model
+    from transformers import AutoConfig, BitsAndBytesConfig
+    from atpgllm.training.model_utils import _resolve_auto_model_class
+
     with open(adapter / "adapter_config.json", "r") as f:
         adapter_config = json.load(f)
     base_model_name = adapter_config["base_model_name_or_path"]
-    
-    # Load quantized base model
-    quant_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=torch.bfloat16,
-    )
-    base_model = AutoModelForCausalLM.from_pretrained(
-        base_model_name,
-        quantization_config=quant_config,
-        device_map=device_map,
-        trust_remote_code=True,
-    )
-    
+
+    cfg = AutoConfig.from_pretrained(base_model_name, trust_remote_code=True)
+    auto_cls, concrete_cls = _resolve_auto_model_class(base_model_name)
+    has_native_quant = bool(getattr(cfg, "quantization_config", None))
+    if load_in_4bit is None:
+        load_in_4bit = not has_native_quant
+
+    load_kwargs: dict[str, Any] = {
+        "device_map": device_map,
+        "trust_remote_code": True,
+        "torch_dtype": torch.bfloat16,
+    }
+    if concrete_cls is not None and not getattr(concrete_cls, "_supports_sdpa", True):
+        load_kwargs["attn_implementation"] = "eager"
+    if load_in_4bit:
+        qcfg = getattr(cfg, "quantization_config", None)
+        if isinstance(qcfg, dict) and qcfg.get("quant_method") == "modelopt":
+            cfg.quantization_config = None
+            load_kwargs["config"] = cfg
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+    base_model = auto_cls.from_pretrained(base_model_name, **load_kwargs)
+
     # Load SFT adapter
     model = PeftModel.from_pretrained(base_model, adapter.as_posix(), adapter_name=REFERENCE_ADAPTER_NAME)
-    
-    # Create a mapping to toggle between POLICY and REFERENCE adapter names.
+
     toggle_map = {POLICY_ADAPTER_NAME: REFERENCE_ADAPTER_NAME, REFERENCE_ADAPTER_NAME: POLICY_ADAPTER_NAME}
-    # Get the adapter's name from the stem of the adapter path.
     adapter_name = adapter.stem
-    # If the current adapter is recognized (either POLICY or REFERENCE), toggle and load the other adapter.
     if adapter_name in toggle_map:
         toggled_adapter_name = toggle_map[adapter_name]
-        # Load the adapter with the toggled name from its parent directory.
         model.load_adapter(adapter.parent / toggled_adapter_name, adapter_name=toggled_adapter_name)
-    
+
     return model
 
 

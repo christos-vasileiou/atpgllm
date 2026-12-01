@@ -4,6 +4,9 @@ from typing import Dict
 import regex as re
 import ast
 import asyncio
+from collections import OrderedDict
+from functools import lru_cache
+import hashlib
 import threading
 import os
 import time
@@ -100,17 +103,41 @@ def observation(snapshot, fault, view=None, outputs=None) -> str:
     return shown_snapshot(table, fault, list(outputs), view or tool_view())
 
 
+_SIM_MODEL_CACHE: "OrderedDict[tuple[str, str], object]" = OrderedDict()
+_SIM_MODEL_CACHE_LOCK = threading.Lock()
+_SIM_MODEL_CACHE_MAX = 128
+
+
 def simulation_model(netlist):
     """The parsed netlist the configured simulator (``FAULT_SIM_BACKEND``) takes."""
-    if resolve_fault_sim_runner().__name__ == 'tetramax_fault_sim':
-        return prepare_netlist(netlist)
-    from atpgllm.training.reward_function_factory import RewardFunctionFactory as RF
-    return prepare_netlist(netlist, _gates(), RF.DECL_RE, RF.NAME_RE)
+    runner_name = resolve_fault_sim_runner().__name__
+    key = (runner_name, hashlib.sha256(str(netlist).encode("utf-8")).hexdigest()[:16])
+    with _SIM_MODEL_CACHE_LOCK:
+        cached = _SIM_MODEL_CACHE.get(key)
+        if cached is not None:
+            _SIM_MODEL_CACHE.move_to_end(key)
+            return cached
+    if runner_name == 'tetramax_fault_sim':
+        parsed = prepare_netlist(netlist)
+    else:
+        from atpgllm.training.reward_function_factory import RewardFunctionFactory as RF
+        parsed = prepare_netlist(netlist, _gates(), RF.DECL_RE, RF.NAME_RE)
+    with _SIM_MODEL_CACHE_LOCK:
+        _SIM_MODEL_CACHE[key] = parsed
+        _SIM_MODEL_CACHE.move_to_end(key)
+        while len(_SIM_MODEL_CACHE) > _SIM_MODEL_CACHE_MAX:
+            _SIM_MODEL_CACHE.popitem(last=False)
+    return parsed
+
+
+@lru_cache(maxsize=4)
+def _load_gates_cached(path_str: str):
+    with open(path_str, encoding='utf-8') as f:
+        return json.load(f)
 
 
 def _gates():
-    with resolve_sim_config_path().open(encoding='utf-8') as f:
-        return json.load(f)
+    return _load_gates_cached(str(resolve_sim_config_path()))
 
 
 def run_fault_simulation(input_vector, output_vector, fault, netlist=None, *,

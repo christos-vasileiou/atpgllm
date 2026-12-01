@@ -204,6 +204,18 @@ def load_quantised_model(
     if base_precision() == "bf16":
         pretrained_kwargs["torch_dtype"] = torch.bfloat16
     else:
+        # Checkpoints stored in ModelOpt NVFP4/MXFP8 (e.g. TML-d24-varloop) carry a
+        # config.quantization_config that transformers dequantizes on load; clear it so
+        # BitsAndBytesConfig can quantize linear layers cleanly for 4-bit QLoRA.
+        from transformers import AutoConfig
+        try:
+            cfg = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+            qcfg = getattr(cfg, "quantization_config", None)
+            if isinstance(qcfg, dict) and qcfg.get("quant_method") == "modelopt":
+                cfg.quantization_config = None
+                pretrained_kwargs["config"] = cfg
+        except Exception:
+            pass
         pretrained_kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_use_double_quant=True,

@@ -8,10 +8,16 @@ import re
 from .search_types import (BudgetExceeded, ConversationState, FINAL_STATUSES,
                            GenerationRequest, stable_seed)
 from .search_verifier import final_fields
-from .revert_template import (parse_tool_call, revert_generation_prompt,
-                              restore_generation_prefix, stringify_tool_arguments_for_template)
-
-CALL_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
+from .revert_template import (
+    count_tool_call_openings,
+    find_tool_call_spans,
+    is_inkling_template,
+    parse_tool_call,
+    revert_assistant_completion,
+    revert_generation_prompt,
+    restore_generation_prefix,
+    stringify_tool_arguments_for_template,
+)
 
 
 class CompletionRunner:
@@ -81,9 +87,9 @@ class CompletionRunner:
         Applies the same checks as :meth:`_tool_boundary` before simulating, so
         that method can consume the result instead of calling the verifier.
         """
-        if self.tool_workers == 1 or state.open_text.count("<tool_call>") != 1:
+        if self.tool_workers == 1 or count_tool_call_openings(state.open_text) != 1:
             return None
-        matches = list(CALL_RE.finditer(state.open_text))
+        matches = find_tool_call_spans(state.open_text)
         if len(matches) != 1 or state.tool_rounds >= self.max_tool_rounds:
             return None
         call = parse_tool_call(matches[0].group())
@@ -95,8 +101,8 @@ class CompletionRunner:
             return None, exc
 
     def _tool_boundary(self, state, problem, context, prefetched=None):
-        matches = list(CALL_RE.finditer(state.open_text))
-        if len(matches) > 1 or state.open_text.count("<tool_call>") > 1:
+        matches = find_tool_call_spans(state.open_text)
+        if len(matches) > 1 or count_tool_call_openings(state.open_text) > 1:
             return self._invalid(state, context, "Only one tool call is allowed per action")
         if not matches:
             return None
@@ -113,8 +119,13 @@ class CompletionRunner:
         keep = state.open_text[:match.end()]
         readable = state.readable[:-len(suffix)] if suffix else state.readable
         call_id = f"call_{state.tool_rounds}_{stable_seed(context.seed, state.messages, keep):08x}"
-        assistant = {"role": "assistant", "content": restore_generation_prefix(keep[:match.start()], self.gen.tokenizer), "tool_calls": [{
-            "id": call_id, "type": "function", "function": deepcopy(call)}]}
+        if is_inkling_template(self.gen.tokenizer):
+            reverted = revert_assistant_completion(keep, tokenizer=self.gen.tokenizer)
+            assistant = reverted[0] if reverted else {"role": "assistant", "content": ""}
+            assistant["tool_calls"] = [{"id": call_id, "type": "function", "function": deepcopy(call)}]
+        else:
+            assistant = {"role": "assistant", "content": restore_generation_prefix(keep[:match.start()], self.gen.tokenizer), "tool_calls": [{
+                "id": call_id, "type": "function", "function": deepcopy(call)}]}
         try:
             if prefetched is None:
                 observation = self.verifier.tool(call, problem, context)
@@ -231,13 +242,18 @@ class CompletionRunner:
                 if result.finish_reason == "length" and count:
                     states[i] = state
                     pending.append(i)
-                elif "<tool_call>" in state.open_text:
+                elif count_tool_call_openings(state.open_text) > 0:
                     states[i] = self._invalid(state, context, "Incomplete tool call at end of assistant turn")
                 else:
                     try:
                         final_fields(state.open_text)
+                        if is_inkling_template(self.gen.tokenizer):
+                            reverted = revert_assistant_completion(state.open_text, tokenizer=self.gen.tokenizer)
+                            final_msg = reverted[0] if reverted else {"role": "assistant", "content": state.open_text}
+                        else:
+                            final_msg = {"role": "assistant", "content": restore_generation_prefix(state.open_text, self.gen.tokenizer)}
                         states[i] = replace(state, status="FINAL", final_answer=state.open_text,
-                                            messages=state.messages + ({"role": "assistant", "content": restore_generation_prefix(state.open_text, self.gen.tokenizer)},),
+                                            messages=state.messages + (final_msg,),
                                             open_text="")
                     except ValueError as exc:
                         states[i] = self._invalid(state, context, str(exc))

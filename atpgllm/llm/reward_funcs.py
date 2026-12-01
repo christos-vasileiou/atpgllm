@@ -113,11 +113,16 @@ def train_scalar_from_reward_components(components: Dict[str, float]) -> float:
 
 
 def extract_json_tool_response_and_convert_to_df(text: str) -> Optional[pd.DataFrame]:
-    """Parse first ``<tool_response>{...}</tool_response>`` blob into a DataFrame, or None."""
-    match = re.search(r"<tool_response>\s*(\{.*?\})\s*</tool_response>", text, re.DOTALL)
+    """Parse first JSON tool response (ChatML ``<tool_response>`` or Inkling ``<|message_tool|>``) into a DataFrame."""
+    match = re.search(
+        r"(?:<tool_response>\s*(\{.*?\})\s*</tool_response>|"
+        r"<\|message_tool\|>[^<]*<\|content_text\|>\s*(\{.*?\})\s*<\|end_message\|>)",
+        text,
+        re.DOTALL,
+    )
     if not match:
         return None
-    blob = match.group(1)
+    blob = match.group(1) if match.group(1) is not None else match.group(2)
     parsed: Any = None
     try:
         parsed = json.loads(blob)
@@ -225,7 +230,12 @@ def _fault_detected_at_pos(simulation_df: pd.DataFrame) -> bool:
 
 
 _THINK_OPEN, _THINK_CLOSE = "<think>", "</think>"
-_TOOL_RESPONSE_BLOCK = re.compile(r"<tool_response>(.*?)</tool_response>", re.DOTALL)
+_INKLING_THINK_OPEN, _INKLING_THINK_CLOSE = "<|content_thinking|>", "<|end_message|>"
+_TOOL_RESPONSE_BLOCK = re.compile(
+    r"(?:<tool_response>(?P<chatml>.*?)</tool_response>|"
+    r"<\|message_tool\|>[^<]*<\|content_text\|>(?P<inkling>.*?)<\|end_message\|>)",
+    re.DOTALL,
+)
 # Checks on the turn that ends a trajectory; a missing final turn fails all.
 _FINAL_TURN_CHECKS = 7
 
@@ -237,7 +247,8 @@ class Trajectory:
     call executed after it, ``{"arguments": ..., "result": <tool text>}``. A
     trajectory that ends on the model's answer has one more turn than calls.
     Trainers pass the executed calls they recorded (``tool_trace``); for other
-    callers the completion text is split at its ``<tool_response>`` blocks.
+    callers the completion text is split at its ``<tool_response>`` or
+    ``<|message_tool|>`` blocks.
     """
 
     def __init__(self, turns: List[str], calls: List[Dict[str, Any]]):
@@ -259,9 +270,10 @@ class Trajectory:
         for match in _TOOL_RESPONSE_BLOCK.finditer(completion):
             turn = completion[start:match.start()]
             call = parse_tool_call(turn)
+            body = match.group("chatml") if match.group("chatml") is not None else match.group("inkling")
             turns.append(turn)
             calls.append({"arguments": call.get("arguments") if call else None,
-                          "result": match.group(1).strip()})
+                          "result": body.strip()})
             start = match.end()
         turns.append(completion[start:])
         return cls(turns, calls)
@@ -279,7 +291,14 @@ def prompt_opens_thinking(prompt: Any) -> bool:
 
 
 def _reasoned(turn: str, opened_by_template: bool) -> bool:
-    """The model closed a thinking block holding non-empty reasoning."""
+    """The model closed a thinking block holding non-empty reasoning (ChatML or Inkling)."""
+    ink_open = turn.find(_INKLING_THINK_OPEN)
+    if ink_open >= 0:
+        ink_close = turn.find(_INKLING_THINK_CLOSE, ink_open + len(_INKLING_THINK_OPEN))
+        if ink_close >= 0:
+            reasoning = turn[ink_open + len(_INKLING_THINK_OPEN):ink_close]
+            if reasoning.strip():
+                return True
     close = turn.find(_THINK_CLOSE)
     if close < 0:
         return False
@@ -295,7 +314,11 @@ def _reasoned(turn: str, opened_by_template: bool) -> bool:
 
 
 def _thinking_closed(turn: str, opened_by_template: bool) -> bool:
-    """A thinking block the turn has open (its own or the template's) is closed."""
+    """A thinking block the turn has open (ChatML or Inkling) is closed."""
+    ink_open = turn.rfind(_INKLING_THINK_OPEN)
+    if ink_open >= 0:
+        if _INKLING_THINK_CLOSE not in turn[ink_open + len(_INKLING_THINK_OPEN):]:
+            return False
     opening = turn.rfind(_THINK_OPEN)
     if opening >= 0:
         return _THINK_CLOSE in turn[opening:]
@@ -410,11 +433,12 @@ def _po_agreement(
 
 
 def _tool_calls_in(text: Optional[str]) -> List[Dict[str, Any]]:
-    """Every tool call written in one model turn, in order."""
-    from atpgllm.training.revert_template import _tool_call_from_inner
+    """Every tool call written in one model turn (ChatML or Inkling), in order."""
+    from atpgllm.training.revert_template import _tool_call_from_inner, find_tool_call_spans
     calls = []
-    for match in re.finditer(r"<tool_call>\s*(.*?)\s*</tool_call>", text or "", re.DOTALL):
-        call = _tool_call_from_inner(match.group(1))
+    for match in find_tool_call_spans(text or ""):
+        inner = match.group("chatml") if match.group("chatml") is not None else match.group("inkling")
+        call = _tool_call_from_inner(inner)
         calls.append(call if call is not None else {"arguments": None})
     return calls
 

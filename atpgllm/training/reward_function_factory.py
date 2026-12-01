@@ -1,7 +1,9 @@
+import asyncio
 import os
 import regex as re
 import json
 import codecs
+import threading
 from typing import Dict, Any, List, Optional, Tuple
 from sympy import symbols, parse_expr
 from sympy.core.symbol import Symbol
@@ -151,6 +153,7 @@ class RewardFunctionFactory:
         self.config_path = str(resolve_sim_config_path(config_path))
         self.gate_funcs = self._load_and_parse_gate_functions()
         self._netlist_cache: Dict[str, OptimizedNetlist] = {}
+        self._netlist_cache_lock = threading.Lock()
         self._max_cache_size = max_cache_size
     
     def _load_and_parse_gate_functions(self) -> Dict[str, Any]:
@@ -208,23 +211,28 @@ class RewardFunctionFactory:
         # Netlist validation: doc_id in the prompt must match the dataset netlist key.
         # parse_doc_id_and_netlist_from_prompt finds doc_id and netlist with multiline-safe
         # quoting (JSON/Python-style); netlist extraction is available for callers/tests.
+        if isinstance(prompt, list):
+            prompt = "\n".join(
+                str(m.get("content", "")) for m in prompt if isinstance(m, dict) and m.get("role") == "user"
+            )
         doc_id, _prompt_netlist = parse_doc_id_and_netlist_from_prompt(prompt)
         are_same = doc_id is not None and doc_id == cache_key
         if are_same:
-            if cache_key not in self._netlist_cache:
-                # Evict oldest entries if cache is full (simple FIFO eviction)
-                if len(self._netlist_cache) >= self._max_cache_size:
-                    # Remove the first (oldest) entry
-                    oldest_key = next(iter(self._netlist_cache))
-                    del self._netlist_cache[oldest_key]
-                
-                self._netlist_cache[cache_key] = prepare_netlist(
-                    netlist_str, 
-                    self.gate_funcs, 
-                    self.DECL_RE, 
-                    self.NAME_RE
-                )
-            return self._netlist_cache[cache_key]
+            from contextlib import nullcontext
+            lock = getattr(self, "_netlist_cache_lock", None)
+            with (lock if lock is not None else nullcontext()):
+                if cache_key not in self._netlist_cache:
+                    # Evict oldest entries if cache is full (simple FIFO eviction)
+                    if len(self._netlist_cache) >= self._max_cache_size:
+                        oldest_key = next(iter(self._netlist_cache))
+                        del self._netlist_cache[oldest_key]
+                    self._netlist_cache[cache_key] = prepare_netlist(
+                        netlist_str,
+                        self.gate_funcs,
+                        self.DECL_RE,
+                        self.NAME_RE,
+                    )
+                return self._netlist_cache[cache_key]
         # If the netlist is not the same, return None.
         return None
     
@@ -269,7 +277,11 @@ class RewardFunctionFactory:
         """Extract detected faults from completion."""
         return RewardFunctionFactory.DETECTED_FAULTS_RE.findall(x)
     
-    def create_reward_function(self, return_component_dicts: bool = False) -> callable:
+    def create_reward_function(
+        self,
+        return_component_dicts: bool = False,
+        async_mode: bool = False,
+    ) -> callable:
         """
         Create a reward function suitable for GRPOTrainer.
         
@@ -359,9 +371,16 @@ class RewardFunctionFactory:
             
             return ret_rewards
 
+        if async_mode:
+            async def async_reward_fn(prompts: List[str], completions: List[str], **kwargs):
+                return await asyncio.to_thread(reward_fn, prompts, completions, **kwargs)
+            target_fn = async_reward_fn
+        else:
+            target_fn = reward_fn
+
         if return_component_dicts:
             # Trainer-side GDPO uses this explicit order. Attaching metadata to
             # the callable avoids treating every diagnostic key as an objective.
-            reward_fn.gdpo_objective_keys, reward_fn.gdpo_objective_weights = active_reward_objectives()
-        
-        return reward_fn
+            target_fn.gdpo_objective_keys, target_fn.gdpo_objective_weights = active_reward_objectives()
+
+        return target_fn

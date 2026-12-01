@@ -30,9 +30,13 @@ cd "$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 # --- activate virtual environment (same resolution as run_training_code.sh) ---
-if [ -n "${PYTHON_VENV:-}" ]; then
+ACTIVE_VENV="${PYTHON_VENV:-}"
+if [ "$ROLE" = "vllm" ] && [ -n "${VLLM_PYTHON_VENV:-}" ]; then
+    ACTIVE_VENV="$VLLM_PYTHON_VENV"
+fi
+if [ -n "$ACTIVE_VENV" ]; then
     # shellcheck source=/dev/null
-    source "$PYTHON_VENV/bin/activate"
+    source "$ACTIVE_VENV/bin/activate"
 elif [ -f "/work/cxv200006/myenv/bin/activate" ]; then
     # shellcheck source=/dev/null
     source /work/cxv200006/myenv/bin/activate

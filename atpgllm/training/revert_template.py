@@ -7,6 +7,7 @@ this module implements format-specific parsers for common chat templates.
 Supported formats:
 - ChatML (Qwen2, Qwen2.5, Qwen3, Qwen3.5, Zephyr, Granite 4.2): <|im_start|>role\\ncontent<|im_end|>
 - Granite 3.x / 4.1: <|start_of_role|>role<|end_of_role|>content<|end_of_text|>
+- Inkling 2 / TML-d24-varloop: <|message_role|><|content_kind|>content<|end_message|>
 - Llama/Mistral: [INST] content [/INST] with <<SYS>> for system
 - DeepSeek-R1-Distill-Qwen: <｜User｜ / <｜Assistant｜ / <｜end▁of▁sentence｜ (full-width)
 
@@ -47,10 +48,30 @@ LLAMA_SYS_END = "<</SYS>>"
 DEEPSEEK_USER = "<｜User｜"
 DEEPSEEK_ASSISTANT = "<｜Assistant｜"
 DEEPSEEK_EOS = "<｜end▁of▁sentence｜"
+# Inkling 2 / TML-d24-varloop special delimiters
+INKLING_MSG_SYSTEM = "<|message_system|>"
+INKLING_MSG_USER = "<|message_user|>"
+INKLING_MSG_MODEL = "<|message_model|>"
+INKLING_MSG_TOOL = "<|message_tool|>"
+INKLING_CONTENT_TEXT = "<|content_text|>"
+INKLING_CONTENT_THINKING = "<|content_thinking|>"
+INKLING_CONTENT_TOOL_JSON = "<|content_invoke_tool_json|>"
+INKLING_CONTENT_XML = "<|content_xml|>"
+INKLING_END_MESSAGE = "<|end_message|>"
+INKLING_END_SAMPLING = "<|content_model_end_sampling|>"
 
 
 def _detect_format_from_string(chat_string: str) -> str:
     """Detect chat format from the string content."""
+    if (
+        INKLING_MSG_SYSTEM in chat_string
+        or INKLING_MSG_USER in chat_string
+        or INKLING_MSG_MODEL in chat_string
+        or INKLING_MSG_TOOL in chat_string
+        or INKLING_CONTENT_TOOL_JSON in chat_string
+        or INKLING_CONTENT_THINKING in chat_string
+    ):
+        return "inkling"
     if GRANITE_START_ROLE in chat_string and GRANITE_END_ROLE in chat_string:
         return "granite"
     if CHATML_IM_START in chat_string and CHATML_IM_END in chat_string:
@@ -66,7 +87,7 @@ def _detect_format_from_string(chat_string: str) -> str:
         return "granite"
     raise ValueError(
         f"Cannot detect chat format from string. "
-        f"Expected ChatML, Granite, Llama, or DeepSeek-R1. First 200 chars: {repr(chat_string[:200])}"
+        f"Expected ChatML, Granite, Inkling, Llama, or DeepSeek-R1. First 200 chars: {repr(chat_string[:200])}"
     )
 
 
@@ -76,6 +97,8 @@ def _detect_format_from_tokenizer(tokenizer: "PreTrainedTokenizerBase") -> Optio
     if template is None:
         return None
     template_str = template if isinstance(template, str) else ""
+    if "message_model" in template_str or "content_invoke_tool_json" in template_str:
+        return "inkling"
     # DeepSeek-R1 uses full-width ｜ - check before ChatML (both may have "User")
     if "User｜" in template_str or "Assistant｜" in template_str or "end▁of▁sentence" in template_str:
         return "deepseek_r1"
@@ -88,17 +111,55 @@ def _detect_format_from_tokenizer(tokenizer: "PreTrainedTokenizerBase") -> Optio
     return None
 
 
+def is_inkling_template(tokenizer_or_template: Any) -> bool:
+    """Return True when the tokenizer or chat template string uses Inkling's protocol."""
+    if tokenizer_or_template is None:
+        return False
+    if isinstance(tokenizer_or_template, str):
+        tpl = tokenizer_or_template
+    else:
+        raw = getattr(tokenizer_or_template, "chat_template", None)
+        tpl = raw if isinstance(raw, str) else ""
+    return "message_model" in tpl or "content_invoke_tool_json" in tpl
+
+
+def decode_skip_special_tokens(tokenizer: Optional["PreTrainedTokenizerBase"]) -> bool:
+    """Inkling encodes thinking and tool-call boundaries as special tokens."""
+    return not is_inkling_template(tokenizer)
+
+
+def tool_stop_strings(tokenizer: Optional["PreTrainedTokenizerBase"] = None) -> List[str]:
+    """Stop strings that end a tool-calling assistant turn for this tokenizer."""
+    if is_inkling_template(tokenizer):
+        return [INKLING_END_SAMPLING, "</tool_call>"]
+    return ["</tool_call>"]
+
+
 # -----------------------------------------------------------------------------
 # ChatML parser (Qwen, Qwen2, Qwen2.5, Zephyr, etc.)
 # -----------------------------------------------------------------------------
 
 TOOL_CALL_PATTERN = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+INKLING_TOOL_CALL_PATTERN = re.compile(
+    r"(?:<\|message_model\|>)?<\|content_invoke_tool_json\|>\s*(.*?)\s*<\|end_message\|>",
+    re.DOTALL,
+)
+ANY_TOOL_CALL_PATTERN = re.compile(
+    r"(?:<tool_call>\s*(?P<chatml>.*?)\s*</tool_call>|"
+    r"(?:<\|message_model\|>)?<\|content_invoke_tool_json\|>\s*(?P<inkling>.*?)\s*<\|end_message\|>)",
+    re.DOTALL,
+)
 TOOL_RESPONSE_PATTERN = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL)
+INKLING_TOOL_RESPONSE_PATTERN = re.compile(
+    r"<\|message_tool\|>([^<]*)<\|content_text\|>(.*?)<\|end_message\|>",
+    re.DOTALL,
+)
 # Qwen and Granite 4.2 both splice tools after this heading (wording after it differs).
 TOOL_SYSTEM_MARKER = "\n\n# Tools\n\n"
 TOOL_SYSTEM_HEADING = "# Tools\n\n"
 _XML_FUNCTION_RE = re.compile(r"<function=([^>\s]+)>(.*?)</function>", re.DOTALL)
 _XML_PARAMETER_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
+_LEADING_THINK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*", re.DOTALL)
 # Granite 4.2 default thinking generation prompt (jinja source uses escaped newlines).
 _GRANITE42_THINK_PROMPT_JINJA = "'<|im_start|>assistant\\n<think>\\n'"
 
@@ -114,7 +175,7 @@ def _coerce_jsonish(value: str) -> Any:
 
 
 def _tool_call_from_inner(inner: str) -> Optional[Dict[str, Any]]:
-    """Parse JSON or Granite 4.2 XML inside ``<tool_call>``."""
+    """Parse ChatML JSON, Inkling JSON (``args``), or Granite 4.2 XML."""
     blob = inner.strip()
     if blob.startswith("{"):
         try:
@@ -122,7 +183,7 @@ def _tool_call_from_inner(inner: str) -> Optional[Dict[str, Any]]:
         except json.JSONDecodeError:
             data = None
         if isinstance(data, dict) and "name" in data:
-            args = data.get("arguments", {})
+            args = data["arguments"] if "arguments" in data else data.get("args", {})
             if isinstance(args, str):
                 try:
                     parsed = json.loads(args)
@@ -142,31 +203,93 @@ def _tool_call_from_inner(inner: str) -> Optional[Dict[str, Any]]:
     return {"name": match.group(1), "arguments": args}
 
 
-def parse_tool_call(text: str) -> Optional[Dict[str, Any]]:
-    """Return the first ``<tool_call>`` as ``{name, arguments}``, or None.
+def find_tool_call_spans(text: str) -> List[re.Match]:
+    """Return every ChatML ``<tool_call>`` or Inkling ``<|content_invoke_tool_json|>`` match."""
+    if not text:
+        return []
+    return list(ANY_TOOL_CALL_PATTERN.finditer(text))
 
-    Accepts Qwen-style JSON (``{"name": ..., "arguments": {...}}``) and
-    Granite 4.2 XML (``<function=name><parameter=k>v</parameter></function>``).
+
+def count_tool_call_openings(text: str) -> int:
+    """Count tool-call opening markers across both ChatML and Inkling protocols."""
+    if not text:
+        return 0
+    return text.count("<tool_call>") + text.count(INKLING_CONTENT_TOOL_JSON)
+
+
+def parse_tool_call(text: str) -> Optional[Dict[str, Any]]:
+    """Return the first tool call as ``{name, arguments}``, or None.
+
+    Accepts Qwen/ChatML JSON (``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``),
+    Granite 4.2 XML (``<tool_call><function=name><parameter=k>v</parameter></function></tool_call>``),
+    and Inkling native JSON (``<|content_invoke_tool_json|>{"name": ..., "args": {...}}<|end_message|>``).
     ``arguments`` is always a dict when parsing succeeds.
     """
     if not text:
         return None
-    match = TOOL_CALL_PATTERN.search(text)
+    match = ANY_TOOL_CALL_PATTERN.search(text)
     if not match:
         return None
-    return _tool_call_from_inner(match.group(1))
+    inner = match.group("chatml") if match.group("chatml") is not None else match.group("inkling")
+    return _tool_call_from_inner(inner)
+
+
+def adapt_messages_for_template(
+    messages: List[Dict[str, Any]],
+    chat_template: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Normalize assistant reasoning and tool arguments for the target chat template.
+
+    When rendering with Inkling's native template, a leading ``<think>...</think>``
+    prefix inside ``content`` is moved to ``reasoning_content`` so the template emits
+    ``<|content_thinking|>`` natively, and any JSON-string tool arguments are parsed
+    back to dicts. ChatML, Granite, Llama, and DeepSeek templates are returned unchanged.
+    """
+    if not is_inkling_template(chat_template):
+        return messages
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            content = message.get("content")
+            if isinstance(content, str) and not message.get("reasoning_content"):
+                match = _LEADING_THINK_RE.match(content)
+                if match:
+                    reasoning = match.group(1).strip()
+                    rest = content[match.end():]
+                    if reasoning:
+                        message["reasoning_content"] = reasoning
+                    message["content"] = rest
+            if not message.get("content") and (message.get("tool_calls") or message.get("reasoning_content")):
+                message["content"] = ""
+        for call in message.get("tool_calls") or []:
+            fn = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    parsed = json.loads(args)
+                    if isinstance(parsed, dict):
+                        fn["arguments"] = parsed
+                except json.JSONDecodeError:
+                    pass
+    return messages
 
 
 def stringify_tool_arguments_for_template(
     messages,
     chat_template: Optional[str] = None,
 ) -> None:
-    """JSON-stringify tool-call argument dicts in place, except Granite 4.2.
+    """JSON-stringify tool-call argument dicts in place, except Granite 4.2 and Inkling.
 
     Qwen and Granite 4.1 jinja accept a JSON string. Granite 4.2 iterates
-    ``arguments|items`` and requires a dict.
+    ``arguments|items`` and Inkling rejects string arguments; both require a dict.
     """
     tpl = chat_template or ""
+    if is_inkling_template(tpl):
+        adapt_messages_for_template(messages, tpl)
+        return
     if (
         "im_start" in tpl
         and "enable_thinking" in tpl
@@ -188,7 +311,8 @@ def stringify_tool_arguments_for_template(
 
 def _assistant_tool_calls_and_text(content: str) -> tuple[List[Dict[str, Any]], str]:
     tool_calls: List[Dict[str, Any]] = []
-    for inner in TOOL_CALL_PATTERN.findall(content):
+    for match in ANY_TOOL_CALL_PATTERN.finditer(content):
+        inner = match.group("chatml") if match.group("chatml") is not None else match.group("inkling")
         parsed = _tool_call_from_inner(inner)
         if parsed:
             tool_calls.append({
@@ -198,7 +322,7 @@ def _assistant_tool_calls_and_text(content: str) -> tuple[List[Dict[str, Any]], 
                     "arguments": parsed["arguments"],
                 },
             })
-    text_content = TOOL_CALL_PATTERN.sub("", content).strip()
+    text_content = ANY_TOOL_CALL_PATTERN.sub("", content).strip()
     return tool_calls, text_content
 
 
@@ -438,12 +562,116 @@ def _parse_granite(chat_string: str) -> List[Dict[str, Any]]:
 
 
 # -----------------------------------------------------------------------------
+# Inkling 2 / TML-d24-varloop parser
+# -----------------------------------------------------------------------------
+
+_INKLING_SEGMENT_RE = re.compile(
+    r"(?P<end_sampling><\|content_model_end_sampling\|>)|"
+    r"<\|message_(?P<role>system|user|model|tool)\|>"
+    r"(?P<name>[^<]*)"
+    r"<\|content_(?P<kind>text|thinking|invoke_tool_json|xml|image)\|>"
+    r"(?P<body>.*?)"
+    r"(?:<\|end_message\|>|(?=<\|message_(?:system|user|model|tool)\|>|<\|content_model_end_sampling\|>|$))",
+    re.DOTALL,
+)
+_INKLING_EFFORT_RE = re.compile(r"^Thinking effort level:\s*[0-9]+(?:\.[0-9]+)?\s*$")
+
+
+def _parse_inkling(chat_string: str) -> List[Dict[str, Any]]:
+    """Parse Inkling ``<|message_*|><|content_*|>...<|end_message|>`` transcripts.
+
+    Template-owned ``tool_declare`` and ``Thinking effort level: ...`` system blocks
+    are skipped so re-rendering with ``apply_chat_template(..., tools=...)`` stays
+    prefix-preserving without duplicating headers.
+    """
+    messages: List[Dict[str, Any]] = []
+    pending_assistant: Optional[Dict[str, Any]] = None
+
+    def flush_assistant() -> None:
+        nonlocal pending_assistant
+        if pending_assistant is None:
+            return
+        msg: Dict[str, Any] = {"role": "assistant"}
+        if pending_assistant["name"]:
+            msg["name"] = pending_assistant["name"]
+        if pending_assistant["reasoning"]:
+            msg["reasoning_content"] = "\n".join(pending_assistant["reasoning"])
+        text = "\n".join(pending_assistant["text"])
+        if text or (not pending_assistant["tool_calls"] and not pending_assistant["reasoning"]):
+            msg["content"] = text
+        else:
+            msg["content"] = ""
+        if pending_assistant["tool_calls"]:
+            msg["tool_calls"] = pending_assistant["tool_calls"]
+        messages.append(msg)
+        pending_assistant = None
+
+    for match in _INKLING_SEGMENT_RE.finditer(chat_string):
+        if match.group("end_sampling"):
+            flush_assistant()
+            continue
+
+        role = match.group("role")
+        name = (match.group("name") or "").strip()
+        kind = match.group("kind")
+        body = match.group("body")
+
+        if role != "model":
+            flush_assistant()
+
+        if role == "system":
+            if name == "tool_declare" and kind == "xml":
+                continue
+            if kind == "text" and _INKLING_EFFORT_RE.match(body):
+                continue
+            if kind == "text":
+                messages.append({"role": "system", "content": body})
+
+        elif role == "user":
+            if kind == "text":
+                messages.append({"role": "user", "content": body})
+
+        elif role == "tool":
+            if kind == "text":
+                tool_msg: Dict[str, Any] = {"role": "tool", "content": body}
+                if name:
+                    tool_msg["name"] = name
+                messages.append(tool_msg)
+
+        elif role == "model":
+            if pending_assistant is None:
+                pending_assistant = {"name": name, "reasoning": [], "text": [], "tool_calls": []}
+            if kind == "thinking":
+                pending_assistant["reasoning"].append(body)
+            elif kind == "invoke_tool_json":
+                parsed = _tool_call_from_inner(body)
+                if parsed:
+                    pending_assistant["tool_calls"].append({
+                        "type": "function",
+                        "function": {
+                            "name": parsed["name"],
+                            "arguments": parsed["arguments"],
+                        },
+                    })
+            elif kind == "text":
+                tool_calls, text_content = _assistant_tool_calls_and_text(body)
+                if text_content:
+                    pending_assistant["text"].append(text_content)
+                if tool_calls:
+                    pending_assistant["tool_calls"].extend(tool_calls)
+
+    flush_assistant()
+    return messages
+
+
+# -----------------------------------------------------------------------------
 # Public API
 # -----------------------------------------------------------------------------
 
 PARSERS = {
     "chatml": _parse_chatml,
     "granite": _parse_granite,
+    "inkling": _parse_inkling,
     "llama": _parse_llama,
     "deepseek_r1": _parse_deepseek_r1,
 }
@@ -461,6 +689,8 @@ def get_generation_prompt_suffix(
     if fmt is None and tokenizer is not None:
         fmt = _detect_format_from_tokenizer(tokenizer)
     fmt = fmt or "chatml"
+    if fmt == "inkling":
+        return ""
     if fmt == "chatml":
         tpl = ""
         if tokenizer is not None:
@@ -529,6 +759,18 @@ def wrap_assistant_for_revert(
     if fmt is None and tokenizer is not None:
         fmt = _detect_format_from_tokenizer(tokenizer)
     fmt = fmt or "chatml"
+    if fmt == "inkling":
+        if INKLING_MSG_MODEL in completion:
+            if completion.rstrip().endswith(INKLING_END_SAMPLING):
+                return completion
+            return f"{completion}{INKLING_END_SAMPLING}"
+        if (
+            INKLING_CONTENT_THINKING in completion
+            or INKLING_CONTENT_TEXT in completion
+            or INKLING_CONTENT_TOOL_JSON in completion
+        ):
+            return f"{INKLING_MSG_MODEL}{completion}{INKLING_END_SAMPLING}"
+        return f"{INKLING_MSG_MODEL}{INKLING_CONTENT_TEXT}{completion}{INKLING_END_MESSAGE}{INKLING_END_SAMPLING}"
     if fmt == "chatml":
         return f"{CHATML_IM_START}assistant\n{completion}{CHATML_IM_END}"
     if fmt == "granite":

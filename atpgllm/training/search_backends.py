@@ -1,6 +1,7 @@
 """Inference adapters with per-request seeds, stop reasons, and token usage."""
 from __future__ import annotations
 
+from .revert_template import decode_skip_special_tokens, tool_stop_strings
 from .search_types import GenerationResult
 
 
@@ -17,10 +18,13 @@ class VLLMGenerator:
         self.context_limit = int(getattr(config, "max_model_len", min(tokenizer.model_max_length, 32768)))
 
     def generate_requests(self, requests):
+        base_stops = tool_stop_strings(self.tokenizer)
+        skip_special = decode_skip_special_tokens(self.tokenizer)
         params = [self._SamplingParams(
             n=1, temperature=float(r.temperature), top_p=float(r.top_p), max_tokens=int(r.max_tokens),
             seed=int(r.seed), stop_token_ids=list(self._base.stop_token_ids or []),
-            stop=["</tool_call>", *r.stop], include_stop_str_in_output=True,
+            stop=[*base_stops, *r.stop], include_stop_str_in_output=True,
+            skip_special_tokens=skip_special,
             logprobs=0 if r.logprobs else None,
         ) for r in requests]
         try:
@@ -57,13 +61,15 @@ class HFGenerator:
         from transformers import GenerationConfig, StoppingCriteria, StoppingCriteriaList
 
         tokenizer = self.tokenizer
-        stop_window = max(32, len(tokenizer.encode("</tool_call>", add_special_tokens=False)) + 8)
+        base_stops = tuple(tool_stop_strings(tokenizer))
+        skip_special = decode_skip_special_tokens(tokenizer)
+        stop_window = max(32, max(len(tokenizer.encode(s, add_special_tokens=False)) for s in base_stops) + 8)
         class ToolStop(StoppingCriteria):
             def __init__(self, prompt_length, stops):
                 self.prompt_length, self.stops = prompt_length, stops
             def __call__(self, input_ids, scores, **kwargs):
                 start = max(self.prompt_length, input_ids.shape[1] - stop_window)
-                tail = tokenizer.decode(input_ids[0, start:], skip_special_tokens=True)
+                tail = tokenizer.decode(input_ids[0, start:], skip_special_tokens=skip_special)
                 return any(stop in tail for stop in self.stops)
 
         device = next(self.model.parameters()).device
@@ -82,17 +88,18 @@ class HFGenerator:
                     eos_token_id=tokenizer.eos_token_id if self._base.eos_token_id is None else self._base.eos_token_id,
                     return_dict_in_generate=True, output_scores=req.logprobs,
                 )
+                stops = (*base_stops, *req.stop)
                 with torch.random.fork_rng(devices=devices), torch.inference_mode():
                     torch.random.default_generator.manual_seed(req.seed)
                     if devices:
                         torch.cuda.manual_seed_all(req.seed)
                     output = self.model.generate(**enc, generation_config=cfg,
-                        stopping_criteria=StoppingCriteriaList([ToolStop(prompt_len, ("</tool_call>", *req.stop))]))
+                        stopping_criteria=StoppingCriteriaList([ToolStop(prompt_len, stops)]))
                 ids = tuple(output.sequences[0, prompt_len:].tolist())
-                text = tokenizer.decode(ids, skip_special_tokens=True)
+                text = tokenizer.decode(ids, skip_special_tokens=skip_special)
                 eos = cfg.eos_token_id
                 eos = eos if isinstance(eos, list) else [eos]
-                finished = bool(ids and ids[-1] in eos) or any(stop in text for stop in ("</tool_call>", *req.stop))
+                finished = bool(ids and ids[-1] in eos) or any(stop in text for stop in stops)
                 logp = None
                 if req.logprobs and output.scores:
                     transitions = self.model.compute_transition_scores(output.sequences, output.scores, normalize_logits=True)

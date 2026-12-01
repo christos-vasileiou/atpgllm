@@ -1607,9 +1607,10 @@ class SFTStoppingCallback(TrainerCallback):
                     pad_token_id=self.tokenizer.pad_token_id,
                 )
 
+                from atpgllm.training.revert_template import decode_skip_special_tokens
                 decoded = self.tokenizer.batch_decode(
                     outputs[:, inputs["input_ids"].shape[1] :],
-                    skip_special_tokens=True,
+                    skip_special_tokens=decode_skip_special_tokens(self.tokenizer),
                 )
                 first_turns.extend(decoded)
 
@@ -1702,9 +1703,10 @@ class SFTStoppingCallback(TrainerCallback):
                         pad_token_id=self.tokenizer.pad_token_id,
                     )
 
+                    from atpgllm.training.revert_template import decode_skip_special_tokens
                     decoded = self.tokenizer.batch_decode(
                         cont_outputs[:, cont_inputs["input_ids"].shape[1] :],
-                        skip_special_tokens=True,
+                        skip_special_tokens=decode_skip_special_tokens(self.tokenizer),
                     )
                     second_turns.extend(decoded)
 
@@ -2102,7 +2104,10 @@ class SFTStoppingCallback(TrainerCallback):
         """
         from atpgllm.training.revert_template import (
             get_generation_prompt_suffix,
+            is_inkling_template,
+            revert_assistant_completion,
             revert_chat_template,
+            stringify_tool_arguments_for_template,
         )
 
         # Strip the trailing generation prompt suffix before parsing
@@ -2113,21 +2118,28 @@ class SFTStoppingCallback(TrainerCallback):
 
         messages = revert_chat_template(clean, tokenizer=self.tokenizer)
 
-        # Content before <tool_call>
-        tc_start = first_turn.find("<tool_call>")
-        content_before = first_turn[:tc_start].strip() if tc_start >= 0 else first_turn.strip()
+        if is_inkling_template(self.tokenizer):
+            reverted = revert_assistant_completion(first_turn, tokenizer=self.tokenizer)
+            assistant_msg = reverted[0] if reverted else {"role": "assistant", "content": ""}
+            assistant_msg["tool_calls"] = [{"type": "function", "function": tool_call_data}]
+        else:
+            tc_start = first_turn.find("<tool_call>")
+            content_before = first_turn[:tc_start].strip() if tc_start >= 0 else first_turn.strip()
 
-        assistant_msg: Dict[str, Any] = {"role": "assistant"}
-        if content_before:
-            assistant_msg["content"] = content_before
-        assistant_msg["tool_calls"] = [
-            {"type": "function", "function": tool_call_data}
-        ]
+            assistant_msg: Dict[str, Any] = {"role": "assistant"}
+            if content_before:
+                assistant_msg["content"] = content_before
+            assistant_msg["tool_calls"] = [
+                {"type": "function", "function": tool_call_data}
+            ]
         messages.append(assistant_msg)
 
         # Tool response
         messages.append(
             {"role": "tool", "name": tool_call_data.get("name", ""), "content": tool_result}
+        )
+        stringify_tool_arguments_for_template(
+            messages, getattr(self.tokenizer, "chat_template", None)
         )
         return messages
 

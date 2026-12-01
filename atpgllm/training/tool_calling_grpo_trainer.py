@@ -21,6 +21,7 @@ import asyncio
 import atexit
 import contextlib
 import copy
+import json
 import os
 import threading
 import time
@@ -45,6 +46,8 @@ from vllm.sampling_params import GuidedDecodingParams
 from contextlib import nullcontext
 
 from atpgllm.training.revert_template import (
+    decode_skip_special_tokens,
+    is_inkling_template,
     parse_tool_call as parse_tool_call_text,
     revert_assistant_completion,
     revert_generation_prompt,
@@ -269,8 +272,10 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
 
             else:
                 with profiling_context(self, reward_func_name):
+                    from atpgllm.training.revert_template import decode_skip_special_tokens
                     completions_decoded = self.processing_class.batch_decode(
-                        completion_ids_list, skip_special_tokens=True
+                        completion_ids_list,
+                        skip_special_tokens=decode_skip_special_tokens(self.processing_class),
                     )
                     output_reward_func = reward_func(
                         prompts=prompts,
@@ -326,8 +331,10 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 self.print = False
 
         if async_funcs_info:
+            from atpgllm.training.revert_template import decode_skip_special_tokens
             completions_decoded = self.processing_class.batch_decode(
-                completion_ids_list, skip_special_tokens=True
+                completion_ids_list,
+                skip_special_tokens=decode_skip_special_tokens(self.processing_class),
             )
 
             async def _invoke_async_reward(index, func, func_name):
@@ -457,13 +464,25 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         try:
             prompt_ids, completion_ids, logprobs, extra_fields = self._generate_single_turn(prompts)
 
+            skip_special = decode_skip_special_tokens(self.processing_class)
             if is_conversational({"prompt": prompts[0]}):
-                contents = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
-                completions = [[{"role": "assistant", "content": restore_generation_prefix(
-                    content, self.processing_class, self.chat_template_kwargs
-                )}] for content in contents]
+                contents = self.processing_class.batch_decode(
+                    completion_ids, skip_special_tokens=skip_special
+                )
+                if is_inkling_template(self.processing_class):
+                    completions = [
+                        revert_assistant_completion(content, tokenizer=self.processing_class)
+                        or [{"role": "assistant", "content": content}]
+                        for content in contents
+                    ]
+                else:
+                    completions = [[{"role": "assistant", "content": restore_generation_prefix(
+                        content, self.processing_class, self.chat_template_kwargs
+                    )}] for content in contents]
             else:
-                completions = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+                completions = self.processing_class.batch_decode(
+                    completion_ids, skip_special_tokens=skip_special
+                )
                 completions = [
                     revert_assistant_completion(
                         completion, tokenizer=self.processing_class
@@ -581,8 +600,9 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             self.processing_class.padding_side = original_padding_side
 
     def _custom_tool_call_loop_impl(self, prompts, prompt_ids, completion_ids, completions, logprobs):
+        skip_special = decode_skip_special_tokens(self.processing_class)
         tool_mask = [[1] * len(ids) for ids in completion_ids]
-        trace = ToolTrace(self.processing_class.batch_decode(completion_ids, skip_special_tokens=True))
+        trace = ToolTrace(self.processing_class.batch_decode(completion_ids, skip_special_tokens=skip_special))
         self._tool_trace = trace.traces
         tool_call_count = 0
         tool_failure_count = 0
@@ -761,7 +781,7 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                             logprobs[idx] = logprobs[idx] + [0.0] * post_tool_length
 
                 post_tool_texts = self.processing_class.batch_decode(
-                    post_tool_ids, skip_special_tokens=True
+                    post_tool_ids, skip_special_tokens=skip_special
                 )
                 trace.continued(idxs_with_tool, post_tool_texts)
 
@@ -823,12 +843,29 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         return tool_mask, completions, completion_ids, logprobs, tool_call_count, tool_failure_count
 
     def _parse_tool_call(self, completion):
+        msg = None
         if isinstance(completion, list):
-            text = completion[-1].get("content", "") if completion else ""
+            msg = completion[-1] if completion else None
+            text = msg.get("content", "") if isinstance(msg, dict) else str(msg or "")
         elif isinstance(completion, dict):
+            msg = completion
             text = completion.get("content", "")
         else:
             text = str(completion)
+
+        if isinstance(msg, dict) and msg.get("tool_calls"):
+            first = msg["tool_calls"][0]
+            fn = first.get("function", {}) if isinstance(first, dict) else {}
+            if isinstance(fn, dict) and fn.get("name"):
+                args = fn.get("arguments", {})
+                if isinstance(args, str):
+                    try:
+                        parsed = json.loads(args)
+                        if isinstance(parsed, dict):
+                            args = parsed
+                    except json.JSONDecodeError:
+                        pass
+                return {"name": fn["name"], "arguments": args if isinstance(args, dict) else {}}
 
         return parse_tool_call_text(text)
 

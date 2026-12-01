@@ -127,7 +127,12 @@ _PAIRS_RE = re.compile(r"Primary outputs, Good/Bad: (.*?)\.(?=\s|$)")
 
 def _reading_head(text: str) -> str:
     """The part of a turn that reads the last answer: before the answer fields and any call."""
-    return (text or "").split("To sum up", 1)[0].split("<tool_call>", 1)[0]
+    return (
+        (text or "")
+        .split("To sum up", 1)[0]
+        .split("<tool_call>", 1)[0]
+        .split("<|content_invoke_tool_json|>", 1)[0]
+    )
 
 
 def reading_verdict(text: str) -> Optional[str]:

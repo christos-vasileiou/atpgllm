@@ -123,22 +123,34 @@ def record_tools(record: dict, use_tools: bool):
     return TOOLS
 
 
-def _format_sft_messages_record(record: dict, use_tools: bool, vectors_as_text: bool = False) -> dict:
+def _format_sft_messages_record(
+    record: dict,
+    use_tools: bool,
+    vectors_as_text: bool = False,
+    chat_template: Optional[str] = None,
+) -> dict:
+    from atpgllm.training.revert_template import adapt_messages_for_template
+
     tools = record_tools(record, use_tools)
     convo = ConversationExample.from_record(record, use_tools=use_tools)
     messages = _vectors_to_text(convo.messages) if vectors_as_text else convo.messages
+    messages = adapt_messages_for_template(messages, chat_template)
     out: dict = {"messages": messages}
     if use_tools:
         out["tools"] = tools
     return out
 
 
-def _format_sft_messages_batch(records: list[dict], use_tools: bool,
-                               vectors_as_text: bool = False) -> list[dict]:
+def _format_sft_messages_batch(
+    records: list[dict],
+    use_tools: bool,
+    vectors_as_text: bool = False,
+    chat_template: Optional[str] = None,
+) -> list[dict]:
     formatted = []
     for raw in records:
         rec = copy.deepcopy(raw)
-        formatted.append(_format_sft_messages_record(rec, use_tools, vectors_as_text))
+        formatted.append(_format_sft_messages_record(rec, use_tools, vectors_as_text, chat_template))
     return formatted
 
 
@@ -222,9 +234,12 @@ def _mark_too_long(
     if not ok:
         return statuses
     tools = TOOLS if use_tools else None
+    chat_template = getattr(tokenizer, "chat_template", None)
     texts = [
         tokenizer.apply_chat_template(
-            _format_sft_messages_record(copy.deepcopy(batch[i]), use_tools)["messages"],
+            _format_sft_messages_record(
+                copy.deepcopy(batch[i]), use_tools, chat_template=chat_template
+            )["messages"],
             tools=record_tools(batch[i], use_tools),
             tokenize=False,
         )
@@ -302,7 +317,9 @@ def _sft_messages_stream(
     def format_records(records: list[dict]) -> list[dict]:
         # Full SFT format stays on the main process to avoid pool deadlocks
         # (classify jobs already occupy worker_pool during pipelined skip).
-        return _format_sft_messages_batch(records, use_tools, vectors_as_text)
+        return _format_sft_messages_batch(
+            records, use_tools, vectors_as_text, getattr(tokenizer, "chat_template", None)
+        )
 
     def consume_classified(batch: list[dict], statuses: list[str]) -> Iterator[dict]:
         nonlocal skipped_valid, skip_done
@@ -508,7 +525,12 @@ def tokenize_with_turn_masks(example: dict, tokenizer) -> dict:
     in the input but leaves the loss. Examples without flags train every
     assistant message, exactly as TRL's own tokenization does.
     """
-    messages = example["messages"]
+    from atpgllm.training.revert_template import adapt_messages_for_template
+
+    messages = adapt_messages_for_template(
+        copy.deepcopy(example["messages"]),
+        getattr(tokenizer, "chat_template", None),
+    )
     processed = tokenizer.apply_chat_template(
         messages, return_dict=True, tokenize=True, return_assistant_tokens_mask=True,
         tools=example.get("tools"),
@@ -1116,8 +1138,10 @@ def format_dataset_for_training(
 
             vectors_as_text = use_tools and tool_vectors_as_text(tokenizer)
 
+            chat_template = getattr(tokenizer, "chat_template", None)
+
             def format_fn(record):
-                return _format_sft_messages_record(record, use_tools, vectors_as_text)
+                return _format_sft_messages_record(record, use_tools, vectors_as_text, chat_template)
 
             mapped = dataset.map(format_fn)
             if max_prompt_length is not None:
