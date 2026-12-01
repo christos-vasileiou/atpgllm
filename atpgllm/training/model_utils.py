@@ -24,6 +24,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import re
 from copy import deepcopy
 
 import torch
@@ -153,6 +154,27 @@ def base_precision() -> str:
     return value
 
 
+def _resolve_auto_model_class(model_name: str):
+    """Return ``(auto_cls, concrete_cls)`` for causal LM or image-text-to-text checkpoints."""
+    from transformers import AutoConfig, MODEL_FOR_CAUSAL_LM_MAPPING
+    try:
+        config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
+    except Exception:
+        return AutoModelForCausalLM, None
+    if type(config) in MODEL_FOR_CAUSAL_LM_MAPPING:
+        return AutoModelForCausalLM, MODEL_FOR_CAUSAL_LM_MAPPING[type(config)]
+    try:
+        from transformers import (
+            AutoModelForImageTextToText,
+            MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING,
+        )
+        if type(config) in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING:
+            return AutoModelForImageTextToText, MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING[type(config)]
+    except ImportError:
+        pass
+    return AutoModelForCausalLM, None
+
+
 def load_quantised_model(
     model_name: str,
     device_map: str | dict = "auto",
@@ -174,6 +196,7 @@ def load_quantised_model(
         pins to a single device (used in DDP mode).
     """
     from transformers.utils import is_flash_attn_3_available, is_flash_attn_2_available
+    auto_cls, concrete_cls = _resolve_auto_model_class(model_name)
     pretrained_kwargs = {
         "device_map": device_map,
         "trust_remote_code": True,
@@ -187,17 +210,21 @@ def load_quantised_model(
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.bfloat16,
         )
-    if is_flash_attn_3_available():
+    supports_flash = getattr(concrete_cls, "_supports_flash_attn", True) if concrete_cls is not None else True
+    supports_sdpa = getattr(concrete_cls, "_supports_sdpa", True) if concrete_cls is not None else True
+    if supports_flash and is_flash_attn_3_available():
         pretrained_kwargs["attn_implementation"] = "flash_attention_3"
-    elif is_flash_attn_2_available():
+    elif supports_flash and is_flash_attn_2_available():
         pretrained_kwargs["attn_implementation"] = "flash_attention_2"
-    else:
+    elif supports_sdpa:
         pretrained_kwargs["attn_implementation"] = "sdpa"
+    else:
+        pretrained_kwargs["attn_implementation"] = "eager"
     if max_memory is None and device_map == "auto":
         max_memory = infer_per_gpu_max_memory()
     if max_memory is not None:
         pretrained_kwargs["max_memory"] = max_memory
-    model = AutoModelForCausalLM.from_pretrained(model_name, **pretrained_kwargs)
+    model = auto_cls.from_pretrained(model_name, **pretrained_kwargs)
     return model
 
 
@@ -667,7 +694,7 @@ def patch_qwen_chat_template_for_assistant_mask(tokenizer) -> bool:
     instead of silently training on every token.
     """
     tpl = tokenizer.chat_template or ""
-    if "{% generation %}" in tpl or "{%- generation %}" in tpl:
+    if re.search(r"\{%-?\s*generation\s*-?%\}", tpl):
         return False
 
     new = tpl.replace(
@@ -747,7 +774,7 @@ def patch_granite_chat_template_for_assistant_mask(tokenizer) -> bool:
     known Granite layout.
     """
     tpl = tokenizer.chat_template or ""
-    if "{% generation %}" in tpl or "{%- generation %}" in tpl:
+    if re.search(r"\{%-?\s*generation\s*-?%\}", tpl):
         return False
 
     new = tpl.replace(
@@ -810,7 +837,7 @@ def patch_granite42_chat_template_for_assistant_mask(tokenizer) -> bool:
     known Granite 4.2 layout.
     """
     tpl = tokenizer.chat_template or ""
-    if "{% generation %}" in tpl or "{%- generation %}" in tpl:
+    if re.search(r"\{%-?\s*generation\s*-?%\}", tpl):
         return False
 
     new = (
@@ -876,7 +903,7 @@ def patch_chat_template_for_assistant_mask(tokenizer) -> bool:
     not silently train on every token.
     """
     tpl = tokenizer.chat_template or ""
-    if "{% generation %}" in tpl or "{%- generation %}" in tpl:
+    if re.search(r"\{%-?\s*generation\s*-?%\}", tpl):
         return False
     if "start_of_role" in tpl and "end_of_role" in tpl:
         return patch_granite_chat_template_for_assistant_mask(tokenizer)
@@ -1108,7 +1135,8 @@ def export_qlora_merged_bf16(
     torch.cuda.empty_cache()
 
     print(f"[export_qlora_merged_bf16] Writing merged bf16 model to: {output_dir}")
-    clean_model = AutoModelForCausalLM.from_pretrained(
+    auto_cls, _ = _resolve_auto_model_class(base_model_name)
+    clean_model = auto_cls.from_pretrained(
         base_model_name,
         dtype=torch.bfloat16,
         device_map="cpu",
