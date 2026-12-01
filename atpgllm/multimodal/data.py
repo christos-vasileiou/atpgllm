@@ -382,11 +382,15 @@ def template_turns(messages: Sequence[Dict[str, Any]], tokenizer) -> List[Dict[s
 
     When the template opens thinking, a turn becomes ``<think>\n`` reasoning
     ``\n</think>\n`` text (Granite 4.2's own layout); a turn without reasoning
-    (the final answer) gets an empty block. The opening ``<think>\n`` is then
-    part of the prompt in SFT and in rollouts alike, and the model learns to
-    write the rest. Other templates get the messages unchanged.
+    (the final answer) gets an empty block. For Inkling templates, leading
+    ``<think>...</think>`` blocks move into ``reasoning_content`` and tool
+    arguments stay dicts. Other templates get the messages unchanged.
     """
-    messages = [dict(message) for message in messages]
+    from atpgllm.training.revert_template import adapt_messages_for_template, is_inkling_template
+
+    messages = [copy.deepcopy(dict(message)) for message in messages]
+    if is_inkling_template(tokenizer):
+        return adapt_messages_for_template(messages, getattr(tokenizer, "chat_template", None))
     if not template_opens_thinking(tokenizer):
         return messages
     for message in messages:
@@ -418,10 +422,15 @@ def tokenize_tool_conversation(
     generation prompt. Raises ValueError if the chat template is not
     prefix-preserving, which would misplace those spans.
     """
+    from atpgllm.training.revert_template import adapt_messages_for_template
+
     # Tool-call arguments stay dicts: Granite 4.2's template iterates them
-    # into XML <parameter=...> blocks (and Qwen2.5's writes a JSON object);
-    # a pre-serialized string would be written again as an escaped string.
-    messages = copy.deepcopy(list(messages))
+    # into XML <parameter=...> blocks, Inkling requires mapping objects, and
+    # Qwen2.5 writes a JSON object.
+    messages = adapt_messages_for_template(
+        copy.deepcopy(list(messages)),
+        getattr(tokenizer, "chat_template", None),
+    )
     ids = _template_ids(tokenizer, messages)
     labels = [-100] * len(ids)
     for index, message in enumerate(messages):

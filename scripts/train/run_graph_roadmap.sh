@@ -6,7 +6,9 @@ source "$CONFIG"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
-if [ -f /proj/trela/christos/myenv/bin/activate ]; then
+if [ -n "${PYTHON_VENV:-}" ] && [ -f "$PYTHON_VENV/bin/activate" ]; then
+    source "$PYTHON_VENV/bin/activate"
+elif [ -f /proj/trela/christos/myenv/bin/activate ]; then
     source /proj/trela/christos/myenv/bin/activate
 fi
 
@@ -155,6 +157,9 @@ case "${STAGE:?STAGE is required}" in
         [ -n "${WEIGHT_DECAY:-}" ] && CMD+=(--weight-decay "$WEIGHT_DECAY")
         [ -n "${LR_SCHEDULE:-}" ] && CMD+=(--lr-schedule "$LR_SCHEDULE")
         [ -n "${ATTN_IMPLEMENTATION:-}" ] && CMD+=(--attn-implementation "$ATTN_IMPLEMENTATION")
+        [ "${LOAD_4BIT:-True}" = False ] && CMD+=(--no-load-4bit)
+        [ -n "${LORA_TARGET_MODULES:-}" ] && CMD+=(--lora-target-modules "$LORA_TARGET_MODULES")
+        [ -n "${LOOP_NUM_PASSES:-}" ] && CMD+=(--loop-num-passes "$LOOP_NUM_PASSES")
         [ -n "${SAVE_TOTAL_LIMIT:-}" ] && CMD+=(--save-total-limit "$SAVE_TOTAL_LIMIT")
         [ -n "${MICRO_BATCH_TOKENS:-}" ] && CMD+=(--micro-batch-tokens "$MICRO_BATCH_TOKENS")
         [ -n "${EVAL_ROWS_PER_CIRCUIT:-}" ] && CMD+=(--eval-rows-per-circuit "$EVAL_ROWS_PER_CIRCUIT")

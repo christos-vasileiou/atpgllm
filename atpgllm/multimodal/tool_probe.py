@@ -35,7 +35,7 @@ from atpgllm.multimodal.data import (
     template_turns,
 )
 from atpgllm.training.conversation import ConversationExample
-from atpgllm.training.revert_template import parse_tool_call
+from atpgllm.training.revert_template import decode_skip_special_tokens, parse_tool_call
 from atpgllm.training.tool_feedback import read_snapshot
 from atpgllm.training.tool_trajectories import simulate
 
@@ -153,7 +153,10 @@ def run_tool_probe(
                 eos_token_id=stop,
                 pad_token_id=tokenizer.pad_token_id,
             )
-            text = tokenizer.decode(output[0], skip_special_tokens=True)
+            text = tokenizer.decode(
+                output[0],
+                skip_special_tokens=decode_skip_special_tokens(tokenizer),
+            )
             called, detects = _call_detects(record, text)
             counts[f"{name}_called"] += called
             counts[f"{name}_detects"] += detects

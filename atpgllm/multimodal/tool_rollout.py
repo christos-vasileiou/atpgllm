@@ -44,17 +44,24 @@ def turn_stop(tokenizer) -> Tuple[str, int]:
     return text, tokenizer.convert_tokens_to_ids(text)
 
 
-def tool_turn_tokens(tokenizer, content: str) -> List[int]:
+def tool_turn_tokens(tokenizer, content: str, tool_name: str | None = None) -> List[int]:
     """Tokens between a model turn that ended on its stop token and the next
     model turn: what the chat template writes there in a whole conversation
     (the rest of the closed turn, the tool answer, the next generation
     prompt). The text after a special token tokenizes the same on its own,
     so this matches the SFT rendering token for token."""
+    from atpgllm.training.revert_template import is_inkling_template
+
     stop, _ = turn_stop(tokenizer)
     base = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
+    tool_msg: Dict[str, Any] = {"role": "tool", "content": content}
+    if tool_name:
+        tool_msg["name"] = tool_name
+    elif is_inkling_template(tokenizer):
+        tool_msg["name"] = "fault_simulation_tool"
     closed = tokenizer.apply_chat_template(base, tokenize=False)
     full = tokenizer.apply_chat_template(
-        base + [{"role": "tool", "content": content}],
+        base + [tool_msg],
         tokenize=False,
         add_generation_prompt=True,
     )
@@ -119,7 +126,7 @@ def rollout_group(
         answers = run_tools([pending[n][1] for n in fresh]) if fresh else []
         results = dict(zip(fresh, answers))
         active = []
-        for n, ((i, _), key) in enumerate(zip(pending, keys)):
+        for n, ((i, call), key) in enumerate(zip(pending, keys)):
             trajectory = trajectories[i]
             if n in results:
                 content = results[n]
@@ -130,7 +137,7 @@ def rollout_group(
                 trajectory.reused_calls += 1
             calls[i] += 1
             trajectory.tool_results.append(content)
-            block = tool_turn_tokens(tokenizer, content)
+            block = tool_turn_tokens(tokenizer, content, tool_name=call.get("name"))
             if len(trajectory.completion_ids) + len(block) >= max_completion_tokens:
                 trajectory.truncated = True
                 continue

@@ -75,14 +75,18 @@ from atpgllm.multimodal import (
 from atpgllm.graph.circuit_sampling import sampled_records
 from atpgllm.graph.dataset import record_to_pyg
 from atpgllm.llm.reward_funcs import train_scalar_from_reward_components
+from types import SimpleNamespace
 from atpgllm.multimodal.data import (
     _compact_netlist_payload,
     _template_ids,
     build_tool_sft_example,
+    collate_anchors,
     collate_tool_sft,
     HINT_STYLES,
     load_hints,
     graph_position,
+    port_anchors,
+    ports_extra,
 )
 from atpgllm.multimodal.tool_rollout import reward_text, reward_trace, rollout_group, turn_stop
 from atpgllm.training.conversation import ConversationExample
@@ -352,6 +356,18 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument(
+        "--lora-target-modules",
+        default="",
+        help="Comma-separated LoRA target module names. Empty uses architecture defaults "
+             "(Inkling2Loop attention linears or standard dense projections).",
+    )
+    parser.add_argument(
+        "--loop-num-passes",
+        type=int,
+        default=None,
+        help="Optional override for variable-loop models such as TML-d24-varloop-research.",
+    )
+    parser.add_argument(
         "--load-4bit",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -385,7 +401,41 @@ def _batched(iterable: Iterable[dict[str, Any]], size: int):
         yield values
 
 
-def _lora_config(args: argparse.Namespace):
+_DEFAULT_DENSE_LORA_TARGETS = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+]
+_INKLING_LORA_TARGETS = [
+    "q_proj.linear",
+    "k_proj.linear",
+    "v_proj.linear",
+    "o_proj.linear",
+    "o_proj.gate_proj",
+]
+
+
+def _is_inkling_model(model_name: str, cfg: Any = None) -> bool:
+    if cfg is not None and getattr(cfg, "model_type", None) == "inkling2_loop":
+        return True
+    lower = (model_name or "").lower()
+    return "inkling" in lower or "varloop" in lower
+
+
+def _lora_targets(args: argparse.Namespace, cfg: Any = None) -> list[str]:
+    raw = (getattr(args, "lora_target_modules", "") or "").strip()
+    if raw:
+        return [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if _is_inkling_model(args.llm, cfg):
+        return list(_INKLING_LORA_TARGETS)
+    return list(_DEFAULT_DENSE_LORA_TARGETS)
+
+
+def _lora_config(args: argparse.Namespace, cfg: Any = None):
     from peft import LoraConfig
 
     return LoraConfig(
@@ -393,34 +443,52 @@ def _lora_config(args: argparse.Namespace):
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
+        target_modules=_lora_targets(args, cfg),
     )
 
 
 def _base_llm(args: argparse.Namespace):
+    from transformers import AutoConfig
+    from atpgllm.training.model_utils import _resolve_auto_model_class
+
+    model_path = local_pretrained(args.llm)
+    auto_cls, concrete_cls = _resolve_auto_model_class(model_path)
+    cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    loop_passes = getattr(args, "loop_num_passes", None)
+    if loop_passes is not None:
+        text_cfg = getattr(cfg, "text_config", cfg)
+        if hasattr(text_cfg, "loop_num_passes"):
+            text_cfg.loop_num_passes = int(loop_passes)
+
+    attn_impl = args.attn_implementation
+    if concrete_cls is not None:
+        if attn_impl in ("flash_attention_2", "flash_attention_3") and not getattr(concrete_cls, "_supports_flash_attn", True):
+            attn_impl = "sdpa" if getattr(concrete_cls, "_supports_sdpa", True) else "eager"
+        elif attn_impl == "sdpa" and not getattr(concrete_cls, "_supports_sdpa", True):
+            attn_impl = "eager"
+
     # One process spreads the model over every visible GPU; a data-parallel
     # rank holds a full copy on its own GPU.
     kwargs: dict[str, Any] = {
+        "config": cfg,
         "torch_dtype": torch.bfloat16,
         "device_map": {"": args.local_rank} if args.world_size > 1 else "auto",
-        "attn_implementation": args.attn_implementation,
+        "attn_implementation": attn_impl,
+        "trust_remote_code": True,
     }
     if args.load_4bit:
+        # Clear native ModelOpt quantization metadata (e.g. TML-d24-varloop) so
+        # BitsAndBytesConfig can quantize linear layers cleanly for 4-bit QLoRA.
+        qcfg = getattr(cfg, "quantization_config", None)
+        if isinstance(qcfg, dict) and qcfg.get("quant_method") == "modelopt":
+            cfg.quantization_config = None
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.bfloat16,
             bnb_4bit_use_double_quant=True,
         )
-    return AutoModelForCausalLM.from_pretrained(local_pretrained(args.llm), **kwargs)
+    return auto_cls.from_pretrained(model_path, **kwargs)
 
 
 def _load_sft_llm(
@@ -442,7 +510,7 @@ def _load_sft_llm(
             adapter_path,
             is_trainable=True,
         )
-    return get_peft_model(base, _lora_config(args))
+    return get_peft_model(base, _lora_config(args, getattr(base, "config", None)))
 
 
 def _load_grpo_llm(
@@ -536,7 +604,12 @@ def _architecture(
     alignment_checkpoint: dict[str, Any],
     args: argparse.Namespace,
 ) -> dict[str, Any]:
-    return {
+    base_cfg = getattr(
+        model.llm.get_base_model() if hasattr(model.llm, "get_base_model") else model.llm,
+        "config",
+        None,
+    )
+    arch = {
         "alignment": alignment_checkpoint["architecture"],
         "multimodal": model.architecture_config,
         "base_model": args.llm,
@@ -545,17 +618,12 @@ def _architecture(
             "r": args.lora_r,
             "alpha": args.lora_alpha,
             "dropout": args.lora_dropout,
-            "targets": [
-                "q_proj",
-                "k_proj",
-                "v_proj",
-                "o_proj",
-                "gate_proj",
-                "up_proj",
-                "down_proj",
-            ],
+            "targets": _lora_targets(args, base_cfg),
         },
     }
+    if getattr(args, "loop_num_passes", None) is not None:
+        arch["loop_num_passes"] = int(args.loop_num_passes)
+    return arch
 
 
 def _graph_device(model: GraphConditionedCausalLM) -> torch.device:
@@ -626,11 +694,14 @@ def _save(
         model.llm.save_pretrained(adapter_path)
     states = _module_state(model)
     if reference_modules is not None:
-        states.update({
+        ref_states = {
             "reference_graph_encoder": reference_modules[0].state_dict(),
             "reference_q_former": reference_modules[1].state_dict(),
             "reference_graph_to_llm": reference_modules[2].state_dict(),
-        })
+        }
+        if len(reference_modules) > 3 and reference_modules[3] is not None:
+            ref_states["reference_port_anchor"] = reference_modules[3].state_dict()
+        states.update(ref_states)
     save_stage_checkpoint(
         path,
         stage=stage,
@@ -1247,20 +1318,53 @@ def _pack(examples: list, max_examples: int, max_tokens: int, prefix_tokens: int
     return groups
 
 
-def _reference_prefix(
-    reference_modules: tuple[torch.nn.Module, torch.nn.Module, torch.nn.Module],
+def _reference_context(
+    reference_modules: tuple[torch.nn.Module, ...],
     graph,
-) -> torch.Tensor:
-    graph_encoder, q_former, projector = reference_modules
+    fusion: str = "prefix",
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.nn.Module]]:
+    """Compute frozen reference graph prefix, node vectors, and port_anchor."""
+    graph_encoder, q_former, projector = reference_modules[:3]
+    port_anchor = reference_modules[3] if len(reference_modules) > 3 else None
     encoded = graph_encoder(graph)
     queries = query_tokens(q_former, encoded, graph)
-    return projector(queries)
+    if fusion == "anchored":
+        weight = projector[0].weight
+        prefix = weight.new_zeros((int(graph.num_graphs), queries.size(1), projector[-1].normalized_shape[0]))
+    else:
+        prefix = projector(queries)
+    if fusion == "prefix":
+        return prefix, None, None
+    nodes, node_mask = q_former.last["nodes"], q_former.last["node_mask"]
+    attention = q_former.pointer_scores("care", queries, nodes).softmax(dim=1)
+    care = torch.einsum("bsn,bsh->bnh", attention, queries[:, q_former.role_slice("care")])
+    return prefix, torch.cat([nodes, care], dim=-1)[node_mask], port_anchor
 
 
-def _grpo_prompt(record: dict[str, Any], tokenizer, netlist_view: str = "graph") -> list[int]:
-    """System + user turn with the tool schema; the netlist is the graph."""
+def _reference_prefix(
+    reference_modules: tuple[torch.nn.Module, ...],
+    graph,
+) -> torch.Tensor:
+    return _reference_context(reference_modules, graph, fusion="prefix")[0]
+
+
+def _grpo_prompt(
+    record: dict[str, Any],
+    tokenizer,
+    netlist_view: str = "graph",
+    *,
+    graph=None,
+    port_bits: bool = False,
+    hints: Optional[dict[tuple, str]] = None,
+) -> Optional[list[int]]:
+    """System + user turn with the tool schema, port names, and optional Stage A hints."""
+    extra = ""
+    if graph is not None and (port_bits or hints is not None):
+        extra = ports_extra(record, graph, port_bits=port_bits, hints=hints)
+        if extra is None:
+            return None
     messages = ConversationExample.prompt_messages_from_record(copy.deepcopy(record))
-    full, compact = _compact_netlist_payload(record, netlist_view)
+    full, compact = _compact_netlist_payload(record, netlist_view, extra)
     for message in messages:
         if message["role"] == "user":
             message["content"] = message["content"].replace(full, compact)
@@ -1370,28 +1474,40 @@ def train_grpo(args: argparse.Namespace) -> None:
     for module in llm.modules():
         if isinstance(module, torch.nn.Dropout):
             module.p = 0.0
-    # --prefix-at must match the SFT model's (the architecture check below).
-    model = GraphConditionedCausalLM(graph_encoder, q_former, llm, prefix_at=args.prefix_at,
-                                     freeze_graph_batchnorm=args.freeze_graph_bn)
+    # --prefix-at and --fusion must match the SFT model's (checked below).
+    model = GraphConditionedCausalLM(
+        graph_encoder,
+        q_former,
+        llm,
+        prefix_at=args.prefix_at,
+        freeze_graph_batchnorm=args.freeze_graph_bn,
+        fusion=args.fusion,
+    )
     _load_module_state(model, source_payload["states"])
     model.set_graph_policy(args.graph_policy)
     device = _graph_device(model)
-    for module in (model.graph_encoder, model.q_former, model.graph_to_llm):
+    for module in _graph_modules(model).values():
         module.to(device)
 
-    reference_modules = (
+    ref_list = [
         copy.deepcopy(model.graph_encoder),
         copy.deepcopy(model.q_former),
         copy.deepcopy(model.graph_to_llm),
-    )
+    ]
+    ref_names = ["graph_encoder", "q_former", "graph_to_llm"]
+    if model.fusion != "prefix":
+        ref_list.append(copy.deepcopy(model.port_anchor))
+        ref_names.append("port_anchor")
+    reference_modules = tuple(ref_list)
     if resume_payload:
-        for module, name in zip(reference_modules, ("graph_encoder", "q_former", "graph_to_llm")):
+        for module, name in zip(reference_modules, ref_names):
             module.load_state_dict(resume_payload["states"][f"reference_{name}"])
     for module in reference_modules:
         module.eval()
         for parameter in module.parameters():
             parameter.requires_grad = False
 
+    prompt_extras = _prompt_extras(args)
     architecture = _architecture(model, alignment, args)
     if source_payload["architecture"] != architecture:
         raise ValueError("SFT/GRPO architecture differs from the source checkpoint.")
@@ -1440,7 +1556,7 @@ def train_grpo(args: argparse.Namespace) -> None:
         result = run_tool_probe(
             model, tokenizer, probes, gate_funcs, vocab, device=device,
             max_new_tokens=args.probe_max_new_tokens, tool_view=args.tool_view,
-            netlist_view=args.netlist_view,
+            netlist_view=args.netlist_view, **prompt_extras,
         )
         samples = result.pop("samples")
         (args.output_dir / f"probe_samples_step{step}.json").write_text(json.dumps(samples, indent=2))
@@ -1465,20 +1581,34 @@ def train_grpo(args: argparse.Namespace) -> None:
         graph = record_to_pyg(record, gate_funcs, vocab, rejections=rejections)
         if graph is None:
             continue
-        prompt_ids = _grpo_prompt(record, tokenizer, args.netlist_view)
+        prompt_ids = _grpo_prompt(
+            record, tokenizer, args.netlist_view, graph=graph, **prompt_extras
+        )
+        if prompt_ids is None:
+            rejections["no_hint"] += 1
+            continue
         if len(prompt_ids) > args.max_prompt_length:
             rejections["prompt_too_long"] += 1
             continue
         graph_at = graph_position(tokenizer, prompt_ids)
+        anchors = None
+        if model.fusion != "prefix":
+            anchors = collate_anchors([
+                SimpleNamespace(
+                    graph=graph,
+                    anchors=port_anchors(tokenizer, prompt_ids, graph_at, graph),
+                )
+            ])
         graph = Batch.from_data_list([graph]).to(device)
 
         model.eval()
         with torch.no_grad():
-            prefix = model.graph_soft_prompt(graph)
+            prefix, node_vectors = model.graph_context(graph)
 
         def generate_turn(contexts: list[list[int]], max_new_tokens: int) -> list[list[int]]:
             return model.generate_turns(
                 prefix, contexts, pad_token_id=tokenizer.pad_token_id, graph_at=graph_at,
+                node_vectors=node_vectors, anchors=anchors,
                 max_new_tokens=max_new_tokens, do_sample=True,
                 temperature=args.temperature, top_p=1.0, top_k=0, eos_token_id=stop,
             )
@@ -1542,14 +1672,21 @@ def train_grpo(args: argparse.Namespace) -> None:
             attention = torch.ones_like(completion)
             with torch.no_grad():
                 model.llm.set_adapter("reference")
+                ref_prefix, ref_nodes, ref_anchor = _reference_context(
+                    reference_modules, graph, fusion=model.fusion
+                )
                 reference = model.completion_log_probs(
                     graph, prompt, prompt_mask, completion, attention,
-                    prefix=_reference_prefix(reference_modules, graph), graph_at=graph_at,
+                    prefix=ref_prefix, graph_at=graph_at,
+                    anchors=anchors, node_vectors=ref_nodes,
+                    port_anchor_module=ref_anchor,
                 )
                 model.llm.set_adapter("policy")
+            pol_prefix, pol_nodes = model.graph_context(graph)
             policy = model.completion_log_probs(
                 graph, prompt, prompt_mask, completion, attention,
-                prefix=model.graph_soft_prompt(graph), graph_at=graph_at,
+                prefix=pol_prefix, graph_at=graph_at,
+                anchors=anchors, node_vectors=pol_nodes,
             )
             loss = graph_grpo_loss(
                 policy,

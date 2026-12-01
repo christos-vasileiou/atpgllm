@@ -156,11 +156,18 @@ class GraphConditionedCausalLM(nn.Module):
         """How much of each anchor vector reaches its tokens (0 at the start)."""
         return float(torch.tanh(self.port_anchor.alpha.detach()))
 
-    def _anchor(self, embeddings: Tensor, node_vectors: Tensor, anchors) -> Tensor:
+    def _anchor(
+        self,
+        embeddings: Tensor,
+        node_vectors: Tensor,
+        anchors,
+        *,
+        port_anchor_module: Optional[nn.Module] = None,
+    ) -> Tensor:
         """``embeddings [B, L, D]`` plus each anchored token's gated, projected
         node vector. ``anchors`` comes from :func:`atpgllm.multimodal.data.collate_anchors`."""
         index, weight = (value.to(embeddings.device) for value in anchors)
-        fusion = self.port_anchor
+        fusion = port_anchor_module if port_anchor_module is not None else self.port_anchor
         added = fusion.proj(node_vectors.to(fusion.proj.weight.dtype)[index[:, 2]])
         added = added * weight.unsqueeze(-1) * torch.tanh(fusion.alpha)
         return embeddings.index_put(
@@ -199,6 +206,7 @@ class GraphConditionedCausalLM(nn.Module):
         graph_at=None,
         anchors=None,
         node_vectors: Optional[Tensor] = None,
+        port_anchor_module: Optional[nn.Module] = None,
     ) -> tuple[Tensor, Tensor]:
         """``prefix`` and ``node_vectors`` are :meth:`graph_context`'s pair
         when the caller computed it (evaluation conditions, shared rollouts);
@@ -209,7 +217,12 @@ class GraphConditionedCausalLM(nn.Module):
         if getattr(self, "fusion", "prefix") != "prefix" and node_vectors is not None:
             if anchors is None:
                 raise ValueError("Anchored fusion needs the batch's anchors.")
-            token_embeddings = self._anchor(token_embeddings, node_vectors, anchors)
+            token_embeddings = self._anchor(
+                token_embeddings,
+                node_vectors,
+                anchors,
+                port_anchor_module=port_anchor_module,
+            )
         prefix = prefix.to(
             device=token_embeddings.device,
             dtype=token_embeddings.dtype,
@@ -230,6 +243,16 @@ class GraphConditionedCausalLM(nn.Module):
             self._insert(attention_mask, prefix_mask, at),
         )
 
+    @staticmethod
+    def _resolve_decoder(base: nn.Module) -> nn.Module:
+        if hasattr(base, "get_decoder"):
+            return base.get_decoder()
+        if hasattr(base, "model"):
+            return base.model
+        if hasattr(base, "language_model"):
+            return base.language_model
+        return base
+
     def forward(
         self,
         graph,
@@ -241,6 +264,7 @@ class GraphConditionedCausalLM(nn.Module):
         graph_at=None,
         anchors=None,
         node_vectors: Optional[Tensor] = None,
+        port_anchor_module: Optional[nn.Module] = None,
         **kwargs,
     ):
         inputs_embeds, full_mask = self._prefix_and_token_embeddings(
@@ -251,6 +275,7 @@ class GraphConditionedCausalLM(nn.Module):
             graph_at=graph_at,
             anchors=anchors,
             node_vectors=node_vectors,
+            port_anchor_module=port_anchor_module,
         )
         # Without padding the mask adds nothing to causal attention, and
         # dropping it lets SDPA use a fused causal kernel instead of
@@ -281,10 +306,12 @@ class GraphConditionedCausalLM(nn.Module):
         )[:, 1:]
         trained = targets != -100
         base = self.llm.get_base_model() if hasattr(self.llm, "get_base_model") else self.llm
-        hidden = base.get_decoder()(
+        decoder_kwargs = dict(kwargs)
+        decoder_kwargs.setdefault("use_cache", False)
+        hidden = self._resolve_decoder(base)(
             inputs_embeds=inputs_embeds,
             attention_mask=full_mask,
-            **kwargs,
+            **decoder_kwargs,
         ).last_hidden_state[:, :-1]
         head = base.get_output_embeddings()
         scale = getattr(base.config, "logits_scaling", 1.0)
@@ -323,6 +350,9 @@ class GraphConditionedCausalLM(nn.Module):
         *,
         prefix: Optional[Tensor] = None,
         graph_at=None,
+        anchors=None,
+        node_vectors: Optional[Tensor] = None,
+        port_anchor_module: Optional[nn.Module] = None,
     ) -> Tensor:
         """Return per-token completion log probabilities ``[B, L]``. The
         graph sits inside the prompt either way, so the completion starts
@@ -335,6 +365,9 @@ class GraphConditionedCausalLM(nn.Module):
             attention_mask,
             prefix=prefix,
             graph_at=graph_at,
+            anchors=anchors,
+            node_vectors=node_vectors,
+            port_anchor_module=port_anchor_module,
             use_cache=False,
         )
         prompt_len = prompt_ids.size(1)
