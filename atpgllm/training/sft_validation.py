@@ -114,15 +114,18 @@ def prepare_circuit_validation(directory, manifest, tokenizer, *, sft_format,
     is an error.
     """
     from collections import Counter
+    import pyarrow as pa
     import pyarrow.parquet as pq
     from datasets import Dataset
     from .dataset_utils import (_classify_sft_messages_batch, _format_sft_messages_record,
-                                _gate_filter_passes, tool_vectors_as_text)
+                                _gate_filter_passes, tokenize_with_turn_masks,
+                                tool_vectors_as_text)
     from .tools import TOOLS
 
     if per_circuit < 1:
         raise ValueError('SFT validation examples per circuit must be positive')
-    use_tools = bool(getattr(tokenizer, 'chat_template', None) and 'tool' in tokenizer.chat_template)
+    chat_template = getattr(tokenizer, 'chat_template', None)
+    use_tools = bool(chat_template and 'tool' in chat_template)
     vectors_as_text = use_tools and tool_vectors_as_text(tokenizer)
     info = {r['circuit_id']: r for r in manifest['circuits'] if r.get('split') == 'validation'}
     index = _ordering_index(directory, info, manifest['seed'])
@@ -173,7 +176,10 @@ def prepare_circuit_validation(directory, manifest, tokenizer, *, sft_format,
                 reasons[status] += 1
                 if status != 'ok' or row['fault'] in kept_faults or len(kept_faults) >= per_circuit:
                     continue
-                formatted = _format_sft_messages_record(copy.deepcopy(row), use_tools, vectors_as_text)
+                formatted = _format_sft_messages_record(
+                    copy.deepcopy(row), use_tools, vectors_as_text,
+                    chat_template=chat_template,
+                )
                 rendered = tokenizer.apply_chat_template(formatted['messages'], tokenize=False,
                                                           tools=TOOLS if use_tools else None)
                 length = len(tokenizer(rendered, add_special_tokens=False)['input_ids'])
@@ -201,10 +207,21 @@ def prepare_circuit_validation(directory, manifest, tokenizer, *, sft_format,
                          f'skipped (max_prompt_length={max_prompt_length}, max_model_len={max_model_len})')
     print(f"[SFT validation] {len(selected)} examples on {len(counts)} of {len(index)} validation "
           f"circuits; {len(skipped)} skipped.", flush=True)
-    return Dataset.from_list(selected), {'examples': identities, 'circuits': counts,
-                                         'skipped_circuits': skipped,
-                                         'max_prompt_length': max_prompt_length,
-                                         'max_model_len': max_model_len, 'per_circuit': per_circuit}
+    try:
+        dataset = Dataset.from_list(selected)
+    except pa.ArrowInvalid:
+        if sft_format != 'messages':
+            raise
+        # Templates that require dict tool arguments (e.g. Inkling) mix 0/1 ints
+        # and 'x' don't-care strings inside tool_calls, which Arrow cannot store
+        # in one struct column. Pre-tokenize to pure int input_ids + assistant_masks.
+        print("[SFT validation] Pre-tokenizing validation examples for Arrow compatibility.",
+              flush=True)
+        dataset = Dataset.from_list([tokenize_with_turn_masks(row, tokenizer) for row in selected])
+    return dataset, {'examples': identities, 'circuits': counts,
+                     'skipped_circuits': skipped,
+                     'max_prompt_length': max_prompt_length,
+                     'max_model_len': max_model_len, 'per_circuit': per_circuit}
 
 
 def cached_circuit_validation(cache_path, key, build):

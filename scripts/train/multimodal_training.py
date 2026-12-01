@@ -505,6 +505,13 @@ def _load_sft_llm(
         base = prepare_model_for_kbit_training(
             base, gradient_checkpointing_kwargs={"use_reentrant": False},
         )
+    else:
+        if hasattr(base, "gradient_checkpointing_enable"):
+            base.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False},
+            )
+        if hasattr(base, "enable_input_require_grads"):
+            base.enable_input_require_grads()
     if adapter_path is not None:
         return PeftModel.from_pretrained(
             base,
@@ -525,7 +532,16 @@ def _load_grpo_llm(
 
     base = _base_llm(args)
     if args.load_4bit:
-        base = prepare_model_for_kbit_training(base)
+        base = prepare_model_for_kbit_training(
+            base, gradient_checkpointing_kwargs={"use_reentrant": False},
+        )
+    else:
+        if hasattr(base, "gradient_checkpointing_enable"):
+            base.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False},
+            )
+        if hasattr(base, "enable_input_require_grads"):
+            base.enable_input_require_grads()
     if resume:
         llm = PeftModel.from_pretrained(
             base,

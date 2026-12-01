@@ -99,3 +99,60 @@ def test_sft_evaluation_selects_lowest_loss_at_matching_save_steps():
     assert config['load_best_model_at_end'] and not config['greater_is_better']
     with pytest.raises(ValueError):
         sft_evaluation_config(0)
+
+
+def test_validation_pretokenizes_when_tool_vectors_mix_ints_and_dont_cares(tmp_path):
+    class InklingLikeTokenizer:
+        chat_template = (
+            '<|message_model|><|content_thinking|><|content_invoke_tool_json|>'
+            '<|end_message|><|content_model_end_sampling|>tool'
+        )
+
+        def apply_chat_template(self, messages, *, tokenize=False, return_dict=False,
+                                return_assistant_tokens_mask=False, tools=None, **kwargs):
+            parts = []
+            mask = []
+            for msg in messages:
+                if msg.get('tool_calls'):
+                    for call in msg['tool_calls']:
+                        assert isinstance(call['function']['arguments'], dict)
+                toks = f"{msg['role']} {msg.get('reasoning_content', '')} {msg.get('content', '')}".split()
+                if msg.get('tool_calls'):
+                    toks.append(json.dumps(msg['tool_calls'], sort_keys=True))
+                parts.extend(toks)
+                mask.extend([1 if msg['role'] == 'assistant' else 0] * len(toks))
+            if tokenize:
+                ids = list(range(1, len(parts) + 1))
+                out = {'input_ids': ids}
+                if return_assistant_tokens_mask:
+                    out['assistant_masks'] = mask
+                return out if return_dict else ids
+            return ' '.join(parts)
+
+        def __call__(self, text, **kwargs):
+            return {'input_ids': [t.split() for t in text]} if isinstance(text, list) else {'input_ids': text.split()}
+
+    folder = tmp_path / 'validation'
+    folder.mkdir()
+    rows = [
+        dict(circuit_id='one', netlist_id='one_netlist', source_module_name='one', module_name='one',
+             netlist='BUF_X u0 (.A(a));\nBUF_X u1 (.A(a));\n',
+             system_content='system', user_content='user', reasoning_content='think',
+             answer_content='answer', fault='sa0 n0', pattern_index=0,
+             input_vector=json.dumps({'a': 1, 'b': 0}), expected_output=json.dumps({'y': 1})),
+        dict(circuit_id='one', netlist_id='one_netlist', source_module_name='one', module_name='one',
+             netlist='BUF_X u0 (.A(a));\nBUF_X u1 (.A(a));\n',
+             system_content='system', user_content='user', reasoning_content='think',
+             answer_content='answer', fault='sa0 n1', pattern_index=1,
+             input_vector=json.dumps({'a': 1, 'b': 'x'}), expected_output=json.dumps({'y': 1})),
+    ]
+    pq.write_table(pa.Table.from_pylist(rows), folder / 'data.parquet')
+    manifest = dict(seed=42, circuits=[dict(circuit_id='one', split='validation')])
+    data, report = prepare_circuit_validation(
+        tmp_path, manifest, InklingLikeTokenizer(),
+        sft_format='messages', max_prompt_length=100, max_model_len=200, per_circuit=2,
+    )
+    assert len(data) == 2
+    assert set(data.column_names) == {'input_ids', 'assistant_masks'}
+    assert all(1 in row['assistant_masks'] and 0 in row['assistant_masks'] for row in data)
+    assert report['circuits']['one']['selected'] == 2

@@ -549,13 +549,20 @@ def train_with_sft(
                 pretokenize_with_turn_masks, tokenize_with_turn_masks,
             )
             train_dataset = pretokenize_with_turn_masks(train_dataset, tokenizer)
-            if eval_dataset is not None:
+            if eval_dataset is not None and "messages" in eval_dataset.column_names:
                 from datasets import Dataset
                 eval_dataset = Dataset.from_list(
                     [tokenize_with_turn_masks(example, tokenizer) for example in eval_dataset])
             pretokenized = True
             print(f"[SFT] {masked} extra examples mask some assistant turns; the stream is "
                   "tokenized with per-turn loss masks.")
+
+    if eval_dataset is not None and "input_ids" in eval_dataset.column_names and not pretokenized:
+        from atpgllm.training.dataset_utils import pretokenize_with_turn_masks
+        train_dataset = pretokenize_with_turn_masks(train_dataset, tokenizer)
+        pretokenized = True
+        print("[SFT] Pre-tokenizing training stream with assistant_masks to match "
+              "pre-tokenized validation set.")
 
     if resume_training_state and skip_buffer_size:
         print(
