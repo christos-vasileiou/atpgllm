@@ -1080,6 +1080,9 @@ def train_sft(args: argparse.Namespace) -> None:
         from torch.nn.parallel import DistributedDataParallel
 
         trained = DistributedDataParallel(model, device_ids=[args.local_rank])
+        from atpgllm.training.inkling_kernels import _find_inkling_text_models
+        if _find_inkling_text_models(model):
+            trained._set_static_graph()
 
     held_out: list = []
     probes: list = []

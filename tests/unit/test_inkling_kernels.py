@@ -247,3 +247,92 @@ def test_liger_flce_sft_trainer_routes_through_ddp_wrapper_and_preserves_standar
     assert base._active_liger_flce is False
     assert torch.allclose(loss, ref_out.loss, atol=1e-5, rtol=1e-5)
     assert len(trainer._metrics["train"]["mean_token_accuracy"]) == 1
+
+
+def test_liger_flce_real_ddp_find_unused_and_looped_checkpointing():
+    """Reproduces the 555705 DDP failure (ModelOutput + looped checkpointed layers + find_unused_parameters=True)."""
+    import os
+    import socket
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel
+    from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=0, world_size=1)
+    try:
+        torch.manual_seed(11)
+        vocab, hidden = 32, 16
+
+        class Inkling2LoopTextModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = nn.Embedding(vocab, hidden)
+                self.loop_layer = nn.Linear(hidden, hidden)
+                self.out_layer = nn.Linear(hidden, hidden)
+
+            def forward(self, input_ids=None, **kwargs):
+                h = self.embed(input_ids)
+                for _ in range(3):
+                    h = grad_checkpoint(lambda x: torch.relu(self.loop_layer(x)), h, use_reentrant=False)
+                h = grad_checkpoint(lambda x: self.out_layer(x), h, use_reentrant=False)
+                return SimpleNamespace(last_hidden_state=h)
+
+        class _ToyLoopedVLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(
+                    final_logit_softcapping=30.0,
+                    logits_scaling=1.0,
+                    get_text_config=lambda: SimpleNamespace(final_logit_softcapping=30.0, logits_scaling=1.0),
+                )
+                self.model = Inkling2LoopTextModel()
+                self.lm_head = nn.Linear(hidden, vocab, bias=False)
+                self.unused_proj = nn.Linear(hidden, hidden)
+
+            def get_decoder(self):
+                return self.model
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids=None, labels=None, **kwargs):
+                h = self.model(input_ids=input_ids).last_hidden_state
+                logits = torch.tanh(self.lm_head(h).float() / 30.0) * 30.0
+                loss = F.cross_entropy(logits[:, :-1].reshape(-1, vocab), labels[:, 1:].reshape(-1), ignore_index=-100)
+                return SimpleNamespace(loss=loss, logits=logits)
+
+        class _FakeBaseTrainer:
+            def __init__(self, model):
+                self.model = model
+                self.args = SimpleNamespace(average_tokens_across_devices=False)
+                self.accelerator = SimpleNamespace(
+                    num_processes=1,
+                    gather_for_metrics=lambda x: x.unsqueeze(0),
+                )
+                self._metrics = {"train": {"mean_token_accuracy": []}, "eval": {"mean_token_accuracy": []}}
+                self._total_train_tokens = 0
+                self._tp_size = 1
+
+        base = _ToyLoopedVLM()
+        ddp = DistributedDataParallel(base, find_unused_parameters=True)
+        TrainerCls = make_liger_flce_sft_trainer_class(_FakeBaseTrainer)
+        trainer = TrainerCls(ddp)
+
+        for _ in range(2):
+            input_ids = torch.randint(0, vocab, (2, 10))
+            labels = input_ids.clone()
+            labels[:, :4] = -100
+            loss = trainer.compute_loss(
+                ddp, {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids), "labels": labels}
+            )
+            loss.backward()
+            ddp.zero_grad()
+        assert getattr(ddp, "_inkling_static_graph_set", False) is True
+    finally:
+        dist.destroy_process_group()

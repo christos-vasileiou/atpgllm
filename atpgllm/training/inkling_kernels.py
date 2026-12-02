@@ -24,6 +24,7 @@ import os
 import sys
 import sysconfig
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -32,6 +33,17 @@ from typing import Any, Optional
 import torch
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
+from transformers.utils import ModelOutput
+
+
+@dataclass
+class LigerFLCEOutput(ModelOutput):
+    """Dict-backed ModelOutput so PyTorch DDP _find_tensors traverses ``loss``."""
+
+    loss: Optional[Tensor] = None
+    token_accuracy: Optional[Tensor] = None
+    valid_tokens: Optional[Tensor] = None
+    logits: Optional[Tensor] = None
 
 
 def _ensure_python_headers_for_triton() -> None:
@@ -655,7 +667,7 @@ def patch_liger_fused_linear_ce(model: nn.Module) -> bool:
             use_liger=True,
         )
         valid_local = (shift_labels != -100).sum()
-        return SimpleNamespace(
+        return LigerFLCEOutput(
             loss=loss_sum,
             token_accuracy=token_acc,
             valid_tokens=valid_local,
@@ -691,6 +703,16 @@ def make_liger_flce_sft_trainer_class(base_trainer_cls):
             mode = "train" if self.model.training else "eval"
             base = _unwrap_base_model(model)
             patch_liger_fused_linear_ce(base)
+
+            # Looped-layer models (e.g. Inkling2Loop) reuse parameters across passes
+            # under gradient checkpointing, which requires DDP static graph mode.
+            if (
+                isinstance(model, torch.nn.parallel.DistributedDataParallel)
+                and not getattr(model, "_inkling_static_graph_set", False)
+                and bool(_find_inkling_text_models(base))
+            ):
+                model._set_static_graph()
+                model._inkling_static_graph_set = True
 
             fwd_inputs = {
                 k: v for k, v in inputs.items()
@@ -737,7 +759,7 @@ def make_liger_flce_sft_trainer_class(base_trainer_cls):
                     self._metrics[mode]["num_tokens"] = [self._total_train_tokens]
 
             if return_outputs:
-                return loss, SimpleNamespace(loss=loss, logits=None)
+                return loss, LigerFLCEOutput(loss=loss, logits=None)
             return loss
 
     LigerFLCESFTTrainer.__name__ = "LigerFLCESFTTrainer"

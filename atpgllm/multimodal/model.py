@@ -338,7 +338,8 @@ class GraphConditionedCausalLM(nn.Module):
             labels.size(0), dtype=token_losses.dtype, device=token_losses.device
         ).index_add_(0, rows, token_losses)
         loss = (sums / trained.sum(dim=1).clamp(min=1)).mean()
-        return SimpleNamespace(loss=loss)
+        from atpgllm.training.inkling_kernels import LigerFLCEOutput
+        return LigerFLCEOutput(loss=loss)
 
     def completion_log_probs(
         self,
