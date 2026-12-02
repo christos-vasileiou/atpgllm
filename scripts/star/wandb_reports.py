@@ -24,7 +24,9 @@ def main():
     run_dir = Path(args.run_dir).resolve()
     id_path = run_dir / "wandb_run_id"
     if not id_path.exists():
-        id_path.write_text(wandb.util.generate_id() + "\n")
+        import secrets
+        gen_id = getattr(getattr(wandb, "util", None), "generate_id", None)
+        id_path.write_text((gen_id() if callable(gen_id) else secrets.token_hex(4)) + "\n")
     run = wandb.init(project=args.project, id=id_path.read_text().strip(), resume="allow",
                      name=f"{run_dir.name}/benchmark", group=run_dir.name, dir=str(run_dir))
     wandb.define_metric("eval_index")

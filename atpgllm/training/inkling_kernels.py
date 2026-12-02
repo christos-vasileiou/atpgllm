@@ -764,3 +764,67 @@ def make_liger_flce_sft_trainer_class(base_trainer_cls):
 
     LigerFLCESFTTrainer.__name__ = "LigerFLCESFTTrainer"
     return LigerFLCESFTTrainer
+
+
+_INKLING_HF_TO_VLLM_SUBSTR = (
+    ("model.language_model.", "model.llm."),
+    (".self_attn.q_proj.linear.", ".attn.wq_du."),
+    (".self_attn.k_proj.linear.", ".attn.wk_dv."),
+    (".self_attn.v_proj.linear.", ".attn.wv_dv."),
+    (".self_attn.o_proj.linear.", ".attn.wo_ud."),
+    (".self_attn.o_proj.gate_proj.", ".attn.gate_attn."),
+    (".self_attn.sink_proj.", ".attn.attn_sink_proj."),
+    (".self_attn.relative_position_bias.linear.", ".attn.wr_du."),
+)
+
+_INKLING_TARGET_MAP = {
+    "q_proj.linear": "wq_du",
+    "k_proj.linear": "wk_dv",
+    "v_proj.linear": "wv_dv",
+    "o_proj.linear": "wo_ud",
+    "o_proj.gate_proj": "gate_attn",
+    "sink_proj": "attn_sink_proj",
+    "relative_position_bias.linear": "wr_du",
+}
+
+
+def convert_inkling_lora_for_vllm(src_dir: Path | str, dst_dir: Optional[Path | str] = None) -> Path:
+    """Convert an HF transformers-5.25 Inkling2Loop PEFT adapter to vLLM's checkpoint key names.
+
+    vLLM's ``Inkling2LoopForConditionalGeneration`` expects checkpoint module names
+    (``model.llm.layers.N.attn.wq_du`` etc.), whereas HF PEFT saves
+    ``model.language_model.layers.N.self_attn.q_proj.linear``. Non-Inkling adapters
+    are returned unchanged (``Path(src_dir)``).
+    """
+    import json
+    from safetensors.torch import load_file, save_file
+
+    src = Path(src_dir)
+    cfg_path = src / "adapter_config.json"
+    weights_path = src / "adapter_model.safetensors"
+    if not cfg_path.is_file() or not weights_path.is_file():
+        return src
+
+    weights = load_file(str(weights_path), device="cpu")
+    is_inkling_hf = any("model.language_model." in k and ".self_attn." in k for k in weights)
+    if not is_inkling_hf:
+        return src
+
+    dst = Path(dst_dir) if dst_dir is not None else src
+    dst.mkdir(parents=True, exist_ok=True)
+
+    renamed: dict[str, Tensor] = {}
+    for key, tensor in weights.items():
+        new_key = key
+        for old_sub, new_sub in _INKLING_HF_TO_VLLM_SUBSTR:
+            new_key = new_key.replace(old_sub, new_sub)
+        renamed[new_key] = tensor
+
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    targets = cfg.get("target_modules")
+    if isinstance(targets, list):
+        cfg["target_modules"] = [_INKLING_TARGET_MAP.get(t, t) for t in targets]
+
+    save_file(renamed, str(dst / "adapter_model.safetensors"))
+    (dst / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return dst

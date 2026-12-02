@@ -103,6 +103,10 @@ else
     echo "No reservation specified"
 fi
 
+if [ -n "${SBATCH_DEPENDENCY:-}" ]; then
+    SBATCH_FLAGS+=(--dependency="$SBATCH_DEPENDENCY")
+fi
+
 echo "sbatch resource overrides (from config):"
 echo "  ${SBATCH_FLAGS[*]}"
 

@@ -50,6 +50,11 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PYTHON = sys.executable
+VLLM_PYTHON = (
+    str(Path(os.environ["VLLM_PYTHON_VENV"]) / "bin" / "python")
+    if os.environ.get("VLLM_PYTHON_VENV")
+    else PYTHON
+)
 TERMINATING = False
 CHILD = None
 
@@ -249,7 +254,7 @@ def evaluate(r, adapter, out, *, manifest=None, problems=None, extra=(), profile
     what = ["--manifest", manifest] if manifest else ["--problems_file", problems]
     wait_for_free_gpus(plan)
     run(["bash", "scripts/rft/with_tetramax.sh", PYTHON, "scripts/rft/fanout.py", "--gpus", gpu_list(plan),
-         "--log_dir", out / "logs", "--", PYTHON, "scripts/rft/evaluate.py", "--adapter", adapter, *what,
+         "--log_dir", out / "logs", "--", VLLM_PYTHON, "scripts/rft/evaluate.py", "--adapter", adapter, *what,
          "--out", out, "--shard", "{shard}", "--num_shards", "{num_shards}",
          "--max_tool_rounds", plan["eval"]["max_tool_rounds"],
          *(["--limit", plan["eval"]["limit"]] if plan["eval"].get("limit") else []), *extra],
@@ -382,7 +387,7 @@ def generate(r, n, adapter):
         r.save()
         deadline = ["--chunk_problems", sample["batch_problems"], "--deadline", at]
     run(["bash", "scripts/rft/with_tetramax.sh", PYTHON, "scripts/rft/fanout.py", "--gpus", gpu_list(plan),
-         "--log_dir", out / "logs", "--", PYTHON, "scripts/star/rationalize.py", "--adapter", adapter,
+         "--log_dir", out / "logs", "--", VLLM_PYTHON, "scripts/star/rationalize.py", "--adapter", adapter,
          "--dataset", plan["dataset"], "--problems_file", r.path(f"round_{n}", "problems.parquet"),
          "--hint_modes", sample["hint_modes"], "--escalate", "--num_samples", sample["num_samples"],
          "--seed", plan["seed"] + n, "--temperature", sample["temperature"],

@@ -336,3 +336,30 @@ def test_liger_flce_real_ddp_find_unused_and_looped_checkpointing():
         assert getattr(ddp, "_inkling_static_graph_set", False) is True
     finally:
         dist.destroy_process_group()
+
+
+def test_convert_inkling_lora_for_vllm(tmp_path):
+    import json
+    from safetensors.torch import load_file, save_file
+    from atpgllm.training.inkling_kernels import convert_inkling_lora_for_vllm
+
+    src = tmp_path / "hf_adapter"
+    src.mkdir()
+    weights = {
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear.lora_A.weight": torch.randn(4, 16),
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.linear.lora_B.weight": torch.randn(16, 4),
+        "base_model.model.model.language_model.layers.0.self_attn.o_proj.gate_proj.lora_A.weight": torch.randn(4, 16),
+        "base_model.model.model.language_model.layers.0.self_attn.o_proj.linear.lora_B.weight": torch.randn(16, 4),
+    }
+    save_file(weights, str(src / "adapter_model.safetensors"))
+    (src / "adapter_config.json").write_text(
+        json.dumps({"r": 4, "target_modules": ["q_proj.linear", "o_proj.linear", "o_proj.gate_proj"]})
+    )
+
+    dst = convert_inkling_lora_for_vllm(src, tmp_path / "vllm_adapter")
+    out_w = load_file(str(dst / "adapter_model.safetensors"))
+    out_cfg = json.loads((dst / "adapter_config.json").read_text())
+    assert "base_model.model.model.llm.layers.0.attn.wq_du.lora_A.weight" in out_w
+    assert "base_model.model.model.llm.layers.0.attn.gate_attn.lora_A.weight" in out_w
+    assert "base_model.model.model.llm.layers.0.attn.wo_ud.lora_B.weight" in out_w
+    assert out_cfg["target_modules"] == ["wq_du", "wo_ud", "gate_attn"]

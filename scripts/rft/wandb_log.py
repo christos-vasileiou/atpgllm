@@ -446,7 +446,9 @@ def main():
     run_dir = Path(args.run_dir).resolve()
     id_path = run_dir / "wandb_run_id"
     if not id_path.exists():
-        id_path.write_text(wandb.util.generate_id() + "\n")
+        import secrets
+        gen_id = getattr(getattr(wandb, "util", None), "generate_id", None)
+        id_path.write_text((gen_id() if callable(gen_id) else secrets.token_hex(4)) + "\n")
     (run_dir / "wandb_logger.pid").write_text(f"{__import__('os').getpid()}\n")
     run = wandb.init(project=args.project, entity=args.entity, id=id_path.read_text().strip(),
                      resume="allow", name=run_dir.name, dir=str(run_dir),

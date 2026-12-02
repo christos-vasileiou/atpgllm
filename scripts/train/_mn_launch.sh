@@ -67,6 +67,11 @@ case "$ROLE" in
     # nodes can reach this server across the cluster network.
     # Expandable segments break the CUDA IPC buffers of vLLM's TP>1 custom all-reduce.
     unset PYTORCH_CUDA_ALLOC_CONF
+    VLLM_EXTRA_ARGS=()
+    if [ "${VLLM_SYNC_MODE:-full}" = "lora" ]; then
+        export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
+        VLLM_EXTRA_ARGS+=(--enable-lora --max-lora-rank "${VLLM_MAX_LORA_RANK:-64}")
+    fi
     exec trl vllm-serve \
         --model "$MN_MODEL" \
         --host 0.0.0.0 \
@@ -75,7 +80,8 @@ case "$ROLE" in
         --tensor-parallel-size "$MN_VLLM_TP" \
         --data-parallel-size "$MN_VLLM_DP" \
         --max-model-len "$MN_VLLM_MAXLEN" \
-        --enable_prefix_caching True
+        --enable_prefix_caching True \
+        "${VLLM_EXTRA_ARGS[@]}"
     ;;
   train)
     # One task per training node (--ntasks-per-node=1). SLURM_PROCID is then the

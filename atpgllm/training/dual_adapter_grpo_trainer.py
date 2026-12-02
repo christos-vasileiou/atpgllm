@@ -727,11 +727,27 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 adapter_names=[self._ref_adapter_name, self._policy_adapter_name],
                 write_files=self.accelerator.is_main_process,
             )
+            if self.accelerator.is_main_process:
+                from atpgllm.training.inkling_kernels import convert_inkling_lora_for_vllm
+                convert_inkling_lora_for_vllm(sync_dir, sync_dir)
             self.accelerator.wait_for_everyone()
             if self.vllm_mode == "server" and self.accelerator.is_main_process:
                 base_url = getattr(self.vllm_client, "base_url", None) or os.environ.get("VLLM_SERVER_URL", "")
                 if base_url:
                     import urllib.request
+                    # When vLLM runs in a separate venv, local is_vllm_available() is False
+                    # on the trainer; detect the live server version for the right wire parser.
+                    try:
+                        import trl.generation.vllm_client as _vc_mod
+                        with urllib.request.urlopen(f"{base_url.rstrip('/')}/version", timeout=10) as vresp:
+                            ver_str = json.loads(vresp.read().decode("utf-8")).get("version", "")
+                        if ver_str:
+                            from packaging.version import Version
+                            sv = Version(ver_str.split("+")[0])
+                            _vc_mod._HAS_GENERATE_LOGPROBS = sv >= Version("0.32.0")
+                            _vc_mod._HAS_RESET_PREFIX_CACHE_SUCCESS = sv >= Version("0.26.0")
+                    except Exception:
+                        pass
                     payload = json.dumps({
                         "lora_name": lora_name,
                         "lora_path": str(sync_dir),
@@ -745,6 +761,8 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                     )
                     with urllib.request.urlopen(req, timeout=60) as resp:
                         resp.read()
+                    if hasattr(self, "vllm_client") and self.vllm_client is not None:
+                        self.vllm_client.model = lora_name
                 if hasattr(self, "vllm_client") and self.vllm_client is not None:
                     self.vllm_client.reset_prefix_cache()
             self.accelerator.wait_for_everyone()

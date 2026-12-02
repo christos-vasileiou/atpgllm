@@ -291,11 +291,13 @@ def build_strategy(adapter, *, num_samples, temperature, top_p, max_tool_rounds,
                   max_model_len=max_model_len, trust_remote_code=True, seed=seed)
         lora = None
     else:
-        rank = json.loads((adapter / "adapter_config.json").read_text()).get("r", 8)
+        from atpgllm.training.inkling_kernels import convert_inkling_lora_for_vllm
+        vllm_adapter = convert_inkling_lora_for_vllm(adapter, adapter / "_vllm_lora")
+        rank = json.loads((vllm_adapter / "adapter_config.json").read_text()).get("r", 8)
         llm = LLM(model=base, tensor_parallel_size=tp_size, enable_lora=True, max_lora_rank=rank,
                   gpu_memory_utilization=gpu_memory_utilization, dtype="bfloat16",
                   max_model_len=max_model_len, trust_remote_code=True, seed=seed)
-        lora = LoRARequest("active_adapter", 1, str(adapter))
+        lora = LoRARequest("active_adapter", 1, str(vllm_adapter))
     params = SamplingParams(n=1, temperature=temperature, top_p=top_p,
                             max_tokens=max_generated_tokens,
                             stop_token_ids=[tokenizer.eos_token_id, tokenizer.pad_token_id])
