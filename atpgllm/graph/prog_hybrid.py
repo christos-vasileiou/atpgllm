@@ -230,6 +230,101 @@ def _pi_class_to_dict(
     return out
 
 
+class CausalPIAutoregressiveDecoder(nn.Module):
+    """Chain-rule autoregressive decoder ``P(v0_p | v0_{<p}, H_k, Q)`` over all PIs.
+
+    Whole-circuit test programs assign dense PI vectors rather than sparse single-fault
+    care sets. This decoder predicts the 3-class ``{0, 1, x}`` value for PI ``p``
+    conditioned on ``(nodes_h[pi_p], q_ctx[pi_p])`` and a causal self-attention summary
+    of all previously chosen PI assignments ``{(pi_j, v0_j) : j < p}``.
+    """
+
+    def __init__(self, hidden_dim: int = 384, num_layers: int = 2, num_heads: int = 8) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.pi_in = nn.Sequential(
+            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.val_emb = nn.Embedding(3, hidden_dim)
+        self.bos_emb = nn.Parameter(torch.randn(hidden_dim) * 0.02)
+        layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=num_heads,
+            dim_feedforward=2 * hidden_dim,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.causal_encoder = nn.TransformerEncoder(layer, num_layers=num_layers, enable_nested_tensor=False)
+        self.out_norm = nn.LayerNorm(hidden_dim)
+        self.out_head = nn.Sequential(
+            nn.Linear(2 * hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 3),
+        )
+
+    def _causal_mask(self, length: int, device: torch.device) -> Tensor:
+        return torch.triu(torch.ones((length, length), dtype=torch.bool, device=device), diagonal=1)
+
+    def forward_teacher_forced(
+        self,
+        nodes_pi: Tensor,   # [B, P, H]
+        q_ctx_pi: Tensor,   # [B, P, H]
+        v0_tgt: Tensor,     # [B, P] long in {0, 1, 2}
+    ) -> Tensor:
+        """Parallel teacher-forced chain-rule logits ``[B, P, 3]`` with zero target leakage."""
+        B, P, H = nodes_pi.shape
+        pi_feat = self.pi_in(torch.cat([nodes_pi, q_ctx_pi], dim=-1))  # [B, P, H]
+        hist = pi_feat.new_empty((B, P, H))
+        hist[:, 0, :] = self.bos_emb
+        if P > 1:
+            hist[:, 1:, :] = pi_feat[:, :-1, :] + self.val_emb(v0_tgt[:, :-1].clamp(0, 2))
+        ctx = self.out_norm(
+            self.causal_encoder(hist, mask=self._causal_mask(P, hist.device), is_causal=True)
+        )
+        return self.out_head(torch.cat([pi_feat, ctx], dim=-1))
+
+    def decode(
+        self,
+        nodes_pi: Tensor,   # [1, P, H]
+        q_ctx_pi: Tensor,   # [1, P, H]
+        *,
+        temperature: float = 0.0,
+    ) -> Tuple[Tensor, Tensor]:
+        """Autoregressively decode ``v0`` across all ``P`` PIs, returning ``(act [P], mean_log_prob)``."""
+        _, P, H = nodes_pi.shape
+        device = nodes_pi.device
+        pi_feat = self.pi_in(torch.cat([nodes_pi, q_ctx_pi], dim=-1))  # [1, P, H]
+        hist_tokens: List[Tensor] = [self.bos_emb.view(1, 1, H)]
+        chosen: List[int] = []
+        lps: List[Tensor] = []
+        for p in range(P):
+            hist = torch.cat(hist_tokens, dim=1)  # [1, p + 1, H]
+            ctx = self.out_norm(
+                self.causal_encoder(hist, mask=self._causal_mask(p + 1, device), is_causal=True)
+            )
+            step_logits = self.out_head(torch.cat([pi_feat[:, p, :], ctx[:, -1, :]], dim=-1)).squeeze(0)  # [3]
+            if temperature > 0.0:
+                dist = torch.distributions.Categorical(logits=step_logits / temperature)
+                act_t = dist.sample()
+                lps.append(dist.log_prob(act_t))
+                act_i = int(act_t.item())
+            else:
+                act_i = int(step_logits.argmax(dim=-1).item())
+                lps.append(F.log_softmax(step_logits, dim=-1)[act_i])
+            chosen.append(act_i)
+            if p + 1 < P:
+                nxt = (pi_feat[:, p, :] + self.val_emb.weight[act_i]).unsqueeze(1)
+                hist_tokens.append(nxt)
+        act = torch.tensor(chosen, dtype=torch.long, device=device)
+        mean_lp = torch.stack(lps).mean() if lps else torch.zeros((), device=device)
+        return act, mean_lp
+
+
 class HybridProgramGenerator(nn.Module):
     """Design I1: Fault-free trunk + dynamic uncovered-fault state-refresh sweep."""
 
@@ -271,15 +366,12 @@ class HybridProgramGenerator(nn.Module):
             d_node=node_dim, hidden_dim=q_hidden, num_queries=num_queries, num_layers=q_layers
         )
         self.decoder = ProgramEntryDecoder(hidden_dim=q_hidden, num_heads=8)
-        self.v0_ar_decoder = None
+        self.v0_ar_decoder: Optional[CausalPIAutoregressiveDecoder] = None
         if ar_v0:
-            from atpgllm.graph.gen_ar import ARPointerValueDecoder
-
-            self.v0_ar_decoder = ARPointerValueDecoder(
-                d_model=q_hidden,
+            self.v0_ar_decoder = CausalPIAutoregressiveDecoder(
+                hidden_dim=q_hidden,
                 num_layers=ar_v0_layers,
-                nhead=8,
-                max_steps=ar_v0_max_steps,
+                num_heads=8,
             )
 
     def init_from_explicit_checkpoint(self, checkpoint_path: Any) -> Dict[str, Any]:
@@ -472,45 +564,10 @@ class HybridProgramGenerator(nn.Module):
         ], dim=0)                                             # [S, N]
         v0_pi_tgt = tgt_v0_all[:, pi_indices]                 # [S, P]
         if self.ar_v0 and self.v0_ar_decoder is not None:
-            P = pi_indices.numel()
-            H = n_act.size(-1)
-            pi_mem = n_act[:, pi_indices, :]                  # [S, P, H]
-            pi_valid = torch.ones((S, P), dtype=torch.bool, device=device)
-            keys, ptr_valid = self.v0_ar_decoder.build_pointer_keys(pi_mem, pi_valid)
-            mem = torch.cat([n_act, q_act], dim=1)
-            mem_valid = torch.ones((S, mem.size(1)), dtype=torch.bool, device=device)
-            stop_id = 2 * P
-            max_cap = min(self.ar_v0_max_steps, P)
-
-            seqs: List[List[Tuple[int, int]]] = []
-            for s_i in range(S):
-                row_tgt = v0_pi_tgt[s_i].tolist()
-                items = [(p_loc, int(c)) for p_loc, c in enumerate(row_tgt) if c in (0, 1)]
-                seqs.append(items[:max_cap])
-            max_t = max(len(s) for s in seqs) + 1
-            step_embeds = pi_mem.new_zeros((S, max_t, H))
-            targets_ar = torch.full((S, max_t), -100, dtype=torch.long, device=device)
-            used_mask = torch.zeros((S, max_t, 2 * P + 1), dtype=torch.bool, device=device)
-            for s_i, seq in enumerate(seqs):
-                step_embeds[s_i, 0] = self.v0_ar_decoder.bos_emb
-                picked: List[int] = []
-                for t, (p_loc, bit) in enumerate(seq):
-                    for prev_p in picked:
-                        used_mask[s_i, t, 2 * prev_p] = True
-                        used_mask[s_i, t, 2 * prev_p + 1] = True
-                    targets_ar[s_i, t] = 2 * p_loc + bit
-                    picked.append(p_loc)
-                    step_embeds[s_i, t + 1] = pi_mem[s_i, p_loc] + self.v0_ar_decoder.val_emb.weight[bit]
-                t_stop = len(seq)
-                for prev_p in picked:
-                    used_mask[s_i, t_stop, 2 * prev_p] = True
-                    used_mask[s_i, t_stop, 2 * prev_p + 1] = True
-                targets_ar[s_i, t_stop] = stop_id
-
-            ar_logits = self.v0_ar_decoder.forward_steps(
-                step_embeds, mem, mem_valid, keys, ptr_valid
-            ).masked_fill(used_mask, -1e9)
-            l_v0 = F.cross_entropy(ar_logits.reshape(-1, ar_logits.size(-1)), targets_ar.reshape(-1), ignore_index=-100)
+            ar_logits = self.v0_ar_decoder.forward_teacher_forced(
+                n_act[:, pi_indices, :], q_ctx[:, pi_indices, :], v0_pi_tgt
+            )
+            l_v0 = F.cross_entropy(ar_logits.reshape(-1, 3), v0_pi_tgt.reshape(-1))
         else:
             l_v0 = F.cross_entropy(v0_pi_logits.reshape(-1, 3), v0_pi_tgt.reshape(-1))
 
@@ -620,42 +677,11 @@ class HybridProgramGenerator(nn.Module):
                 # Sample/decode v0 on PI nodes (conditioned joint AR when ar_v0=True)
                 v0_full = torch.full((n,), 2, dtype=torch.long, device=device)
                 if self.ar_v0 and self.v0_ar_decoder is not None:
-                    P = pi_indices.numel()
-                    H = nodes_h.size(-1)
-                    pi_mem = nodes_h[:, pi_indices, :]        # [1, P, H]
-                    pi_valid = torch.ones((1, P), dtype=torch.bool, device=device)
-                    keys, ptr_valid = self.v0_ar_decoder.build_pointer_keys(pi_mem, pi_valid)
-                    mem = torch.cat([nodes_h, self._last_queries], dim=1)
-                    mem_valid = torch.ones((1, mem.size(1)), dtype=torch.bool, device=device)
-                    stop_id = 2 * P
-                    max_cap = min(self.ar_v0_max_steps, P)
-                    used = torch.zeros((1, 2 * P + 1), dtype=torch.bool, device=device)
-                    step_emb = self.v0_ar_decoder.bos_emb.view(1, 1, H)
-                    ar_lps: List[Tensor] = []
-                    for _t in range(max_cap):
-                        logits_all = self.v0_ar_decoder.forward_steps(
-                            step_emb, mem, mem_valid, keys, ptr_valid
-                        )
-                        row_l = logits_all[0, -1, :].masked_fill(used[0], -1e9)
-                        if temperature > 0.0:
-                            dist_ar = torch.distributions.Categorical(logits=row_l / temperature)
-                            act_t = dist_ar.sample()
-                            ar_lps.append(dist_ar.log_prob(act_t))
-                            act_i = int(act_t.item())
-                        else:
-                            act_i = int(row_l.argmax(dim=-1).item())
-                            ar_lps.append(F.log_softmax(row_l, dim=-1)[act_i])
-                        if act_i == stop_id:
-                            break
-                        p_loc, bit = act_i // 2, act_i % 2
-                        v0_full[pi_indices[p_loc]] = bit
-                        used = used.clone()
-                        used[0, 2 * p_loc] = True
-                        used[0, 2 * p_loc + 1] = True
-                        nxt = (pi_mem[0, p_loc] + self.v0_ar_decoder.val_emb.weight[bit]).view(1, 1, H)
-                        step_emb = torch.cat([step_emb, nxt], dim=1)
-                    if ar_lps:
-                        log_probs.append(torch.stack(ar_lps).mean())
+                    act0, lp0 = self.v0_ar_decoder.decode(
+                        nodes_h[:, pi_indices, :], q_ctx[:, pi_indices, :], temperature=temperature
+                    )
+                    log_probs.append(lp0)
+                    v0_full[pi_indices] = act0
                 else:
                     v0_pi_logits = v0_logits[0, pi_indices]  # [P, 3]
                     if temperature > 0.0:
@@ -759,11 +785,16 @@ class HybridProgramGenerator(nn.Module):
             use_sample = consecutive_misses > 0
             tau = max(0.1, float(temperature))
 
-            v0_pi_logits = v0_logits[0, pi_indices]
-            if use_sample:
-                act0 = torch.distributions.Categorical(logits=v0_pi_logits / tau).sample()
+            if self.ar_v0 and self.v0_ar_decoder is not None:
+                act0, _ = self.v0_ar_decoder.decode(
+                    nodes_h[:, pi_indices, :], q_ctx[:, pi_indices, :], temperature=tau if use_sample else 0.0
+                )
             else:
-                act0 = v0_pi_logits.argmax(dim=-1)
+                v0_pi_logits = v0_logits[0, pi_indices]
+                if use_sample:
+                    act0 = torch.distributions.Categorical(logits=v0_pi_logits / tau).sample()
+                else:
+                    act0 = v0_pi_logits.argmax(dim=-1)
             v0_full = torch.full((n,), 2, dtype=torch.long, device=device)
             v0_full[pi_indices] = act0
             v0_dict = _pi_class_to_dict(v0_full, graph.node_names, pi_list, sample.inputs)
@@ -818,6 +849,7 @@ def load_hybrid_checkpoint(checkpoint: str, device: torch.device) -> Tuple[Hybri
         q_hidden=a.get("q_hidden", 384),
         q_layers=a.get("q_layers", 4),
         num_queries=a.get("num_queries", 16),
+        ar_v0=bool(a.get("ar_v0", False)),
     )
     model.load_state_dict(payload["model"], strict=True)
     return model.to(device).eval(), vocab

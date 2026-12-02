@@ -373,3 +373,7 @@ def test_phase5_explicit_to_implicit_transfer_and_ar_v0_program_generator(tmp_pa
     (-total_lp).backward()
     assert prog_model.v0_ar_decoder.bos_emb.grad is not None
     assert stats["c_sa"] >= 0.0 and stats["c_tf"] >= 0.0
+
+    # Verify generate_program exercises CausalPIAutoregressiveDecoder cleanly.
+    gen_entries = prog_model.generate_program(sample, compiled, max_steps=4, device=torch.device("cpu"))
+    assert len(gen_entries) >= 1 and set(gen_entries[0]["v0"].keys()) == {"a", "b", "c"}
