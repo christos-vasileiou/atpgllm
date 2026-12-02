@@ -43,16 +43,21 @@ def _substate(state: dict[str, Any], prefix: str) -> dict[str, Any]:
 def load_aligned_graph_stack(
     checkpoint_path: str | Path,
     vocab: GateAttributeVocab,
-) -> tuple[NetlistGraphEncoder, GraphQFormer, dict[str, Any]]:
+) -> tuple[Any, Any, dict[str, Any]]:
     """Load only inference-time graph modules, without the Stage-1 text encoder.
 
-    Also accepts a BRIDGES re-test checkpoint (``train_retest``), whose
-    Q-Former is the fault-seeded :class:`RoleQueryFormer`."""
+    Accepts:
+    - Stage-1 graph-text alignment checkpoints
+    - BRIDGES re-test checkpoints (``train_retest``, both ``gin`` and ``sweep``)
+    - Explicit generative graph checkpoints (``train_gen_explicit``, ``ar`` and ``diffusion``)
+    """
     import torch
 
     peek = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
     if isinstance(peek, dict) and peek.get("format") == RETEST_FORMAT:
         return _load_retest_stack(peek, vocab)
+    if isinstance(peek, dict) and peek.get("arch") in ("ar", "diffusion") and "model" in peek and "vocab" in peek:
+        return _load_gen_explicit_stack(peek, vocab)
     checkpoint = load_stage_checkpoint(
         checkpoint_path,
         expected_stages=[STAGE_GRAPH_TEXT_ALIGNMENT],
@@ -86,30 +91,55 @@ def load_aligned_graph_stack(
     return graph_encoder, q_former, checkpoint
 
 
+def _match_saved_vocab(saved_dict: dict[str, Any], vocab: GateAttributeVocab) -> GateAttributeVocab:
+    saved = GateAttributeVocab.from_dict(saved_dict)
+    if saved.fingerprint == vocab.with_state_cells().fingerprint:
+        return saved
+    if saved.fingerprint != vocab.fingerprint:
+        raise ValueError("graph checkpoint was trained with another gate vocabulary")
+    return vocab
+
+
 def _load_retest_stack(payload: dict[str, Any], vocab: GateAttributeVocab):
-    """Encoder and role Q-Former from a ``train_retest`` checkpoint."""
+    """Encoder (``gin`` or ``sweep``) and role Q-Former from a ``train_retest`` checkpoint."""
     from atpgllm.graph.retest_qformer import RoleQueryFormer
 
-    encoder = payload["args"].get("encoder", "gin")
-    if encoder != "gin":
-        raise ValueError(f"graph checkpoint uses encoder {encoder!r}; the multimodal stack supports only 'gin'")
-    saved = GateAttributeVocab.from_dict(payload["vocab"])
-    if saved.fingerprint == vocab.with_state_cells().fingerprint:
-        # Trained with state cells: graphs must be encoded with them too. The
-        # caller takes this vocabulary from the returned ``vocab`` entry.
-        vocab = saved
-    elif saved.fingerprint != vocab.fingerprint:
-        raise ValueError("re-test checkpoint was trained with another gate vocabulary")
     a = payload["args"]
-    graph_encoder = NetlistGraphEncoder(vocab=vocab, node_dim=a["node_dim"], gin_hidden_dim=a["node_dim"],
-                                        gin_num_layers=a["gin_layers"])
-    q_former = RoleQueryFormer(d_node=graph_encoder.out_dim, hidden_dim=a["q_hidden"],
-                               slots_per_role=a["slots"], num_layers=a["q_layers"])
+    encoder = a.get("encoder", "gin")
+    vocab = _match_saved_vocab(payload["vocab"], vocab)
+    if encoder == "gin":
+        graph_encoder: Any = NetlistGraphEncoder(
+            vocab=vocab,
+            node_dim=a["node_dim"],
+            gin_hidden_dim=a["node_dim"],
+            gin_num_layers=a["gin_layers"],
+        )
+    elif encoder == "sweep":
+        from atpgllm.graph.sweep_encoder import SweepEncoder
+
+        graph_encoder = SweepEncoder(
+            vocab=vocab,
+            node_dim=a["node_dim"],
+            heads=a.get("sweep_heads", a.get("heads", 4)),
+            rounds=a.get("sweep_rounds", a.get("rounds", 1)),
+            dual=bool(a.get("dual", False)),
+            local_features=bool(a.get("local_features", False)),
+        )
+    else:
+        raise ValueError(f"Unsupported graph encoder {encoder!r}; expected 'gin' or 'sweep'")
+
+    q_former = RoleQueryFormer(
+        d_node=graph_encoder.out_dim,
+        hidden_dim=a["q_hidden"],
+        slots_per_role=a["slots"],
+        num_layers=a["q_layers"],
+    )
     state = payload["model"]
     graph_encoder.load_state_dict(_substate(state, "encoder"), strict=True)
     q_former.load_state_dict(_substate(state, "q_former"), strict=True)
     architecture = {
         "format": RETEST_FORMAT,
+        "encoder_type": encoder,
         "graph_encoder": dict(graph_encoder.config),
         "qformer": "role_query_former",
         "qformer_hidden_dim": a["q_hidden"],
@@ -119,3 +149,67 @@ def _load_retest_stack(payload: dict[str, Any], vocab: GateAttributeVocab):
         "train_step": payload.get("step"),
     }
     return graph_encoder, q_former, {"architecture": architecture, "stage": "bridges_retest", "vocab": vocab}
+
+
+def _load_gen_explicit_stack(payload: dict[str, Any], vocab: GateAttributeVocab):
+    """Encoder (``SweepEncoder`` / ``AssignmentSweepEncoder``) and ``RoleQueryFormer`` from ``train_gen_explicit``."""
+    from atpgllm.graph.retest_qformer import RoleQueryFormer
+
+    arch = payload["arch"]
+    a = payload.get("args") or {}
+    vocab = _match_saved_vocab(payload["vocab"], vocab)
+    node_dim = a.get("node_dim", 256)
+    heads = a.get("sweep_heads", 4)
+    rounds = a.get("sweep_rounds", 1)
+    dual = bool(a.get("dual", False))
+    local_features = bool(a.get("local_features", False))
+
+    if arch == "ar":
+        from atpgllm.graph.sweep_encoder import SweepEncoder
+
+        graph_encoder: Any = SweepEncoder(
+            vocab=vocab,
+            node_dim=node_dim,
+            heads=heads,
+            rounds=rounds,
+            dual=dual,
+            local_features=local_features,
+        )
+    elif arch == "diffusion":
+        from atpgllm.graph.gen_diffusion import AssignmentSweepEncoder
+
+        graph_encoder = AssignmentSweepEncoder(
+            vocab=vocab,
+            node_dim=node_dim,
+            heads=heads,
+            rounds=rounds,
+            dual=dual,
+            local_features=local_features,
+        )
+    else:
+        raise ValueError(f"Unsupported gen_explicit arch {arch!r}")
+
+    q_hidden = a.get("q_hidden", 512)
+    slots = a.get("slots", 4)
+    q_layers = a.get("q_layers", 6)
+    q_former = RoleQueryFormer(
+        d_node=graph_encoder.out_dim,
+        hidden_dim=q_hidden,
+        slots_per_role=slots,
+        num_layers=q_layers,
+    )
+    state = payload["model"]
+    graph_encoder.load_state_dict(_substate(state, "encoder"), strict=True)
+    q_former.load_state_dict(_substate(state, "q_former"), strict=True)
+    architecture = {
+        "format": f"gen_explicit_{arch}",
+        "encoder_type": "sweep" if arch == "ar" else "assignment_sweep",
+        "graph_encoder": dict(graph_encoder.config),
+        "qformer": "role_query_former",
+        "qformer_hidden_dim": q_hidden,
+        "num_queries": q_former.num_queries,
+        "slots_per_role": slots,
+        "qformer_layers": q_layers,
+        "train_step": payload.get("step"),
+    }
+    return graph_encoder, q_former, {"architecture": architecture, "stage": f"gen_explicit_{arch}", "vocab": vocab}

@@ -242,9 +242,14 @@ class HybridProgramGenerator(nn.Module):
         q_hidden: int = 384,
         q_layers: int = 4,
         num_queries: int = 16,
+        ar_v0: bool = False,
+        ar_v0_layers: int = 2,
+        ar_v0_max_steps: int = 64,
     ) -> None:
         super().__init__()
         self.node_dim = node_dim
+        self.ar_v0 = ar_v0
+        self.ar_v0_max_steps = ar_v0_max_steps
         self.trunk = FaultFreeProgramTrunk(vocab, node_dim=node_dim, heads=heads)
         self.fault_model_emb = nn.Embedding(3, node_dim)  # 0=sa, 1=tf, 2=mixed
         self.cov_proj = nn.Linear(1, node_dim)
@@ -266,6 +271,66 @@ class HybridProgramGenerator(nn.Module):
             d_node=node_dim, hidden_dim=q_hidden, num_queries=num_queries, num_layers=q_layers
         )
         self.decoder = ProgramEntryDecoder(hidden_dim=q_hidden, num_heads=8)
+        self.v0_ar_decoder = None
+        if ar_v0:
+            from atpgllm.graph.gen_ar import ARPointerValueDecoder
+
+            self.v0_ar_decoder = ARPointerValueDecoder(
+                d_model=q_hidden,
+                num_layers=ar_v0_layers,
+                nhead=8,
+                max_steps=ar_v0_max_steps,
+            )
+
+    def init_from_explicit_checkpoint(self, checkpoint_path: Any) -> Dict[str, Any]:
+        """Transfer pretrained explicit ``SweepEncoder`` weights into ``FaultFreeProgramTrunk``.
+
+        Accepts checkpoints from ``train_gen_explicit`` (``ar`` / ``diffusion``) or
+        ``train_retest`` (``encoder="sweep"``). Exact-shape tensors are copied directly;
+        when ``attr.mlp.0.weight`` includes trailing fault/assignment context columns,
+        its leading fault-free columns are sliced cleanly into the fault-free trunk.
+        """
+        from pathlib import Path
+
+        payload = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
+        raw_state = payload.get("model", payload)
+        enc_state = {
+            k[len("encoder."):]: v
+            for k, v in raw_state.items()
+            if k.startswith("encoder.")
+        }
+        if not enc_state:
+            enc_state = dict(raw_state)
+
+        trunk_state = self.trunk.state_dict()
+        updated = dict(trunk_state)
+        loaded = 0
+        sliced = 0
+        skipped: List[str] = []
+
+        for key, target in trunk_state.items():
+            src = enc_state.get(key)
+            if src is None:
+                skipped.append(key)
+                continue
+            if src.shape == target.shape:
+                updated[key] = src.to(dtype=target.dtype)
+                loaded += 1
+            elif (
+                src.ndim == 2
+                and target.ndim == 2
+                and src.shape[0] == target.shape[0]
+                and src.shape[1] > target.shape[1]
+            ):
+                # Leading columns correspond to gate attribute embeddings + structural/local
+                # features, omitting trailing fault/assignment context channels.
+                updated[key] = src[:, : target.shape[1]].to(dtype=target.dtype)
+                sliced += 1
+            else:
+                skipped.append(key)
+
+        self.trunk.load_state_dict(updated, strict=True)
+        return {"loaded": loaded, "sliced": sliced, "skipped": skipped}
 
     def refresh_state(
         self,
@@ -303,6 +368,7 @@ class HybridProgramGenerator(nn.Module):
         seed_vec = (task_emb + uncov_pool).unsqueeze(0)  # [1, D]
 
         queries, nodes_h = self.q_former(h_k, seed_vec)
+        self._last_queries = queries
         stop_logit, type_logits, v0_logits, q_ctx = self.decoder.forward_v0(queries, nodes_h)
         return stop_logit, type_logits, v0_logits, q_ctx, nodes_h
 
@@ -405,7 +471,48 @@ class HybridProgramGenerator(nn.Module):
             for st in steps
         ], dim=0)                                             # [S, N]
         v0_pi_tgt = tgt_v0_all[:, pi_indices]                 # [S, P]
-        l_v0 = F.cross_entropy(v0_pi_logits.reshape(-1, 3), v0_pi_tgt.reshape(-1))
+        if self.ar_v0 and self.v0_ar_decoder is not None:
+            P = pi_indices.numel()
+            H = n_act.size(-1)
+            pi_mem = n_act[:, pi_indices, :]                  # [S, P, H]
+            pi_valid = torch.ones((S, P), dtype=torch.bool, device=device)
+            keys, ptr_valid = self.v0_ar_decoder.build_pointer_keys(pi_mem, pi_valid)
+            mem = torch.cat([n_act, q_act], dim=1)
+            mem_valid = torch.ones((S, mem.size(1)), dtype=torch.bool, device=device)
+            stop_id = 2 * P
+            max_cap = min(self.ar_v0_max_steps, P)
+
+            seqs: List[List[Tuple[int, int]]] = []
+            for s_i in range(S):
+                row_tgt = v0_pi_tgt[s_i].tolist()
+                items = [(p_loc, int(c)) for p_loc, c in enumerate(row_tgt) if c in (0, 1)]
+                seqs.append(items[:max_cap])
+            max_t = max(len(s) for s in seqs) + 1
+            step_embeds = pi_mem.new_zeros((S, max_t, H))
+            targets_ar = torch.full((S, max_t), -100, dtype=torch.long, device=device)
+            used_mask = torch.zeros((S, max_t, 2 * P + 1), dtype=torch.bool, device=device)
+            for s_i, seq in enumerate(seqs):
+                step_embeds[s_i, 0] = self.v0_ar_decoder.bos_emb
+                picked: List[int] = []
+                for t, (p_loc, bit) in enumerate(seq):
+                    for prev_p in picked:
+                        used_mask[s_i, t, 2 * prev_p] = True
+                        used_mask[s_i, t, 2 * prev_p + 1] = True
+                    targets_ar[s_i, t] = 2 * p_loc + bit
+                    picked.append(p_loc)
+                    step_embeds[s_i, t + 1] = pi_mem[s_i, p_loc] + self.v0_ar_decoder.val_emb.weight[bit]
+                t_stop = len(seq)
+                for prev_p in picked:
+                    used_mask[s_i, t_stop, 2 * prev_p] = True
+                    used_mask[s_i, t_stop, 2 * prev_p + 1] = True
+                targets_ar[s_i, t_stop] = stop_id
+
+            ar_logits = self.v0_ar_decoder.forward_steps(
+                step_embeds, mem, mem_valid, keys, ptr_valid
+            ).masked_fill(used_mask, -1e9)
+            l_v0 = F.cross_entropy(ar_logits.reshape(-1, ar_logits.size(-1)), targets_ar.reshape(-1), ignore_index=-100)
+        else:
+            l_v0 = F.cross_entropy(v0_pi_logits.reshape(-1, 3), v0_pi_tgt.reshape(-1))
 
         # Batched v1 logits on all TF steps simultaneously!
         tf_idx = [i for i, is_tf in enumerate(type_tgt.tolist()) if is_tf == 1]
@@ -510,18 +617,55 @@ class HybridProgramGenerator(nn.Module):
                     is_tf = int(type_logits.argmax(dim=-1).item())
                     log_probs.append(F.log_softmax(type_logits, dim=-1)[0, is_tf])
 
-                # Sample/decode v0 on PI nodes
-                v0_pi_logits = v0_logits[0, pi_indices]  # [P, 3]
-                if temperature > 0.0:
-                    d0 = torch.distributions.Categorical(logits=v0_pi_logits / temperature)
-                    act0 = d0.sample()
-                    log_probs.append(d0.log_prob(act0).mean())
-                else:
-                    act0 = v0_pi_logits.argmax(dim=-1)
-                    log_probs.append(F.log_softmax(v0_pi_logits, dim=-1).gather(1, act0.unsqueeze(-1)).mean())
-
+                # Sample/decode v0 on PI nodes (conditioned joint AR when ar_v0=True)
                 v0_full = torch.full((n,), 2, dtype=torch.long, device=device)
-                v0_full[pi_indices] = act0
+                if self.ar_v0 and self.v0_ar_decoder is not None:
+                    P = pi_indices.numel()
+                    H = nodes_h.size(-1)
+                    pi_mem = nodes_h[:, pi_indices, :]        # [1, P, H]
+                    pi_valid = torch.ones((1, P), dtype=torch.bool, device=device)
+                    keys, ptr_valid = self.v0_ar_decoder.build_pointer_keys(pi_mem, pi_valid)
+                    mem = torch.cat([nodes_h, self._last_queries], dim=1)
+                    mem_valid = torch.ones((1, mem.size(1)), dtype=torch.bool, device=device)
+                    stop_id = 2 * P
+                    max_cap = min(self.ar_v0_max_steps, P)
+                    used = torch.zeros((1, 2 * P + 1), dtype=torch.bool, device=device)
+                    step_emb = self.v0_ar_decoder.bos_emb.view(1, 1, H)
+                    ar_lps: List[Tensor] = []
+                    for _t in range(max_cap):
+                        logits_all = self.v0_ar_decoder.forward_steps(
+                            step_emb, mem, mem_valid, keys, ptr_valid
+                        )
+                        row_l = logits_all[0, -1, :].masked_fill(used[0], -1e9)
+                        if temperature > 0.0:
+                            dist_ar = torch.distributions.Categorical(logits=row_l / temperature)
+                            act_t = dist_ar.sample()
+                            ar_lps.append(dist_ar.log_prob(act_t))
+                            act_i = int(act_t.item())
+                        else:
+                            act_i = int(row_l.argmax(dim=-1).item())
+                            ar_lps.append(F.log_softmax(row_l, dim=-1)[act_i])
+                        if act_i == stop_id:
+                            break
+                        p_loc, bit = act_i // 2, act_i % 2
+                        v0_full[pi_indices[p_loc]] = bit
+                        used = used.clone()
+                        used[0, 2 * p_loc] = True
+                        used[0, 2 * p_loc + 1] = True
+                        nxt = (pi_mem[0, p_loc] + self.v0_ar_decoder.val_emb.weight[bit]).view(1, 1, H)
+                        step_emb = torch.cat([step_emb, nxt], dim=1)
+                    if ar_lps:
+                        log_probs.append(torch.stack(ar_lps).mean())
+                else:
+                    v0_pi_logits = v0_logits[0, pi_indices]  # [P, 3]
+                    if temperature > 0.0:
+                        d0 = torch.distributions.Categorical(logits=v0_pi_logits / temperature)
+                        act0 = d0.sample()
+                        log_probs.append(d0.log_prob(act0).mean())
+                    else:
+                        act0 = v0_pi_logits.argmax(dim=-1)
+                        log_probs.append(F.log_softmax(v0_pi_logits, dim=-1).gather(1, act0.unsqueeze(-1)).mean())
+                    v0_full[pi_indices] = act0
                 v0_dict = _pi_class_to_dict(v0_full, graph.node_names, pi_list, sample.inputs)
 
                 v1_dict = None

@@ -168,6 +168,7 @@ class ARPointerValueATPG(nn.Module):
         max_steps: int = 96,
         local_features: bool = False,
         ar_order: str = "topo",
+        dual: bool = False,
     ) -> None:
         super().__init__()
         self.ar_order = ar_order
@@ -177,7 +178,7 @@ class ARPointerValueATPG(nn.Module):
             node_dim=node_dim,
             heads=sweep_heads,
             rounds=sweep_rounds,
-            dual=False,
+            dual=dual,
             local_features=local_features,
         )
         self.sp_head = nn.Sequential(
@@ -558,4 +559,75 @@ def build_ar_from_args(vocab: GateAttributeVocab, args: Any) -> ARPointerValueAT
         max_steps=a.get("max_steps", 96),
         local_features=a.get("local_features", False),
         ar_order=a.get("ar_order", "topo"),
+        dual=a.get("dual", False),
     )
+
+
+@torch.no_grad()
+def export_joint_hint_entry(
+    model: nn.Module,
+    graph: Data,
+    inputs: Sequence[str],
+    outputs: Sequence[str] = (),
+    *,
+    num_candidates: int = 3,
+    mode: str = "beam",
+    device: torch.device = torch.device("cpu"),
+    compiled: Any = None,
+    parsed: Any = None,
+    diff_steps: int = 4,
+) -> Dict[str, Any]:
+    """Export calibrated top-k named-port joint candidate vectors for multimodal prompts.
+
+    Works uniformly with ``ARPointerValueATPG`` (E2) and ``MaskedDiffusionATPG`` (E1/E1-Prop)
+    and attaches expected observation PO probabilities from the RoleQueryFormer ``obs`` head.
+    """
+    model.eval()
+    if hasattr(model, "decoder") and isinstance(model.decoder, ARPointerValueDecoder):
+        candidates = model.sample_vectors(
+            graph, inputs, num_samples=num_candidates, mode=mode, device=device
+        )
+        batch = Batch.from_data_list([graph]).to(device)
+        ctx = model.encode(batch)
+        queries, nodes = ctx["queries"], ctx["nodes"]
+    else:
+        candidates = model.sample_vectors(
+            graph,
+            inputs,
+            num_samples=num_candidates,
+            steps=diff_steps,
+            device=device,
+            compiled=compiled,
+            parsed=parsed,
+        )
+        batch = Batch.from_data_list([graph]).to(device)
+        out = model.forward(batch)
+        queries, nodes = out["queries"], out["nodes"]
+
+    # Deduplicate candidate vectors while keeping order (candidate 0 is greedy / highest-prob).
+    unique: List[Dict[str, Any]] = []
+    seen = set()
+    for vec in candidates:
+        compact = {k: v for k, v in vec.items() if str(v).lower() != "x"}
+        sig = tuple(sorted((k, str(v)) for k, v in compact.items()))
+        if sig not in seen:
+            seen.add(sig)
+            unique.append(compact)
+
+    obs_probs: Dict[str, float] = {}
+    if outputs and hasattr(model, "q_former") and hasattr(model.q_former, "pointer_logits"):
+        obs_logits = model.q_former.pointer_logits("obs", queries, nodes)[0]
+        probs = torch.sigmoid(obs_logits).cpu().tolist()
+        names = list(getattr(graph, "node_names", ()))
+        name_to_p = {names[i]: float(probs[i]) for i in range(min(len(names), len(probs)))}
+        for out_name in outputs:
+            if out_name in name_to_p:
+                obs_probs[out_name] = round(name_to_p[out_name], 4)
+
+    return {
+        "hint": unique[0] if unique else {},
+        "joint": {
+            "candidates": unique[:num_candidates],
+            "outputs": obs_probs,
+        },
+    }

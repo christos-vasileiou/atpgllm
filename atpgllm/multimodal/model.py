@@ -116,11 +116,18 @@ class GraphConditionedCausalLM(nn.Module):
         for parameter in self.q_former.parameters():
             parameter.requires_grad = policy in {"qformer", "last_layer", "full"}
         if policy == "last_layer":
-            for parameter in self.graph_encoder.dag_gin.layers[-1].parameters():
-                parameter.requires_grad = True
-            if self.graph_encoder.dag_gin.jk_proj is not None:
-                for parameter in self.graph_encoder.dag_gin.jk_proj.parameters():
+            if hasattr(self.graph_encoder, "dag_gin"):
+                for parameter in self.graph_encoder.dag_gin.layers[-1].parameters():
                     parameter.requires_grad = True
+                if self.graph_encoder.dag_gin.jk_proj is not None:
+                    for parameter in self.graph_encoder.dag_gin.jk_proj.parameters():
+                        parameter.requires_grad = True
+            else:
+                for attr_name in ("bwd", "out", "mix"):
+                    sub = getattr(self.graph_encoder, attr_name, None)
+                    if sub is not None:
+                        for parameter in sub.parameters():
+                            parameter.requires_grad = True
         # With anchors only, the slot holds zeros and its projector is unused
         # (two-GPU training fails on trainable parameters without a gradient).
         for parameter in self.graph_to_llm.parameters():

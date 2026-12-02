@@ -186,7 +186,30 @@ class SweepEncoder(nn.Module):
             e = e + fault_edge.to(e.dtype).unsqueeze(-1) * self.fault_edge_emb
         return e
 
-    def _dual(self, data, level: Tensor, rlevel: Tensor) -> Dict[str, Tensor]:
+    def encode_fault_free(self, data) -> Tensor:
+        """Run the fault-free forward sweep once per circuit so multiple faults can reuse it."""
+        level, rlevel = self.levels(data)
+        src, dst = data.edge_index[0], data.edge_index[1]
+        fault_feats = getattr(data, "fault_feats", None)
+        n_nodes = data.gate_attrs.size(0)
+        zero_fault = (
+            torch.zeros_like(fault_feats)
+            if fault_feats is not None
+            else data.structural_feats.new_zeros((n_nodes, 5))
+        )
+        feats = self.node_features(data, level, rlevel)
+        x_good = self.attr(data.gate_attrs, feats, zero_fault)
+        good, _ = self.fwd(x_good, level, src, dst, self.edge_vectors(data, with_fault=False))
+        return good
+
+    def _dual(
+        self,
+        data,
+        level: Tensor,
+        rlevel: Tensor,
+        *,
+        good_cache: Optional[Tensor] = None,
+    ) -> Dict[str, Tensor]:
         src, dst = data.edge_index[0], data.edge_index[1]
         fault_feats = getattr(data, "fault_feats", None)
         if fault_feats is None:
@@ -195,28 +218,32 @@ class SweepEncoder(nn.Module):
         if fault_edge is None:
             fault_edge = data.structural_feats.new_zeros(src.numel())
         feats = self.node_features(data, level, rlevel)
-        x_good = self.attr(data.gate_attrs, feats, torch.zeros_like(fault_feats))
+        if good_cache is None:
+            x_good = self.attr(data.gate_attrs, feats, torch.zeros_like(fault_feats))
+            good, _ = self.fwd(x_good, level, src, dst, self.edge_vectors(data, with_fault=False))
+        else:
+            good = good_cache.to(device=data.gate_attrs.device)
         x_faulty = self.attr(data.gate_attrs, feats, fault_feats)
-        good, _ = self.fwd(x_good, level, src, dst, self.edge_vectors(data, with_fault=False))
         e = self.edge_vectors(data)
         on_fault_net = fault_edge > 0.5
         stuck = self.stuck_emb((fault_feats[src, 4] > 0.5).long())             # [E, d]
         faulty, a_fwd = self.fwd(x_faulty, level, src, dst, e,
                                  source_override=stuck, override_mask=on_fault_net)
-        cone = fanout_cone(data.edge_index, x_good.size(0), dst[on_fault_net])
+        cone = fanout_cone(data.edge_index, good.size(0), dst[on_fault_net])
         faulty = torch.where(cone.unsqueeze(-1), faulty, good)
-        start = self.mix(torch.cat([good, faulty, faulty - good], dim=-1))
+        discrepancy = faulty - good
+        start = self.mix(torch.cat([good, faulty, discrepancy], dim=-1))
         bwd, a_bwd = self.bwd(start, rlevel, dst, src, e)
         self.last_attention = {"fwd": a_fwd.detach(), "bwd": a_bwd.detach()}
         return {"x": self.out(torch.cat([faulty, bwd], dim=-1)), "fwd": faulty, "bwd": bwd,
-                "fwd_good": good, "fwd_faulty": faulty}
+                "fwd_good": good, "fwd_faulty": faulty, "discrepancy": discrepancy}
 
-    def forward(self, data) -> Dict[str, Tensor]:
+    def forward(self, data, *, good_cache: Optional[Tensor] = None) -> Dict[str, Tensor]:
         level, rlevel = self.levels(data)
         src, dst = data.edge_index[0], data.edge_index[1]
         extra: Dict[str, Tensor] = {}
         if self.dual:
-            extra = self._dual(data, level, rlevel)
+            extra = self._dual(data, level, rlevel, good_cache=good_cache)
             x, fwd, bwd = extra.pop("x"), extra.pop("fwd"), extra.pop("bwd")
         else:
             x = self.attr(data.gate_attrs, self.node_features(data, level, rlevel),

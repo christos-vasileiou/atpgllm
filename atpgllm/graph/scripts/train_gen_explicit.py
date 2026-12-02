@@ -166,6 +166,7 @@ def main() -> None:
     ap.add_argument("--q-layers", type=int, default=6)
     ap.add_argument("--slots", type=int, default=4)
     ap.add_argument("--local-features", action="store_true")
+    ap.add_argument("--dual", action="store_true", help="Arm A2: good-machine + fault-injected dual forward sweep.")
     # E1 diffusion options
     ap.add_argument("--prop-cond", action="store_true", help="E1-Prop: 3-valued logic propagation conditioning.")
     ap.add_argument("--diff-steps", type=int, default=4)

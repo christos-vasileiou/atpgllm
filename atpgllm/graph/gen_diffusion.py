@@ -29,7 +29,7 @@ from atpgllm.graph.netlist_parser import NUM_STRUCTURAL_FEATURES
 from atpgllm.graph.node_encoder import AttributeDecompositionEncoder
 from atpgllm.graph.retest_qformer import RoleQueryFormer, anti_collapse, soft_pointer_bce
 from atpgllm.graph.size.trunk import NUM_LOCAL_FEATURES
-from atpgllm.graph.sweep_encoder import SweepEncoder
+from atpgllm.graph.sweep_encoder import SweepEncoder, fanout_cone
 
 NUM_ASSIGN_CHANNELS = 3  # (assign_0, assign_1, assign_x)
 
@@ -43,6 +43,7 @@ class AssignmentSweepEncoder(SweepEncoder):
         node_dim: int = 256,
         heads: int = 4,
         rounds: int = 1,
+        dual: bool = False,
         per_attr_dim: int = 16,
         attr_hidden: int = 128,
         local_features: bool = False,
@@ -52,7 +53,7 @@ class AssignmentSweepEncoder(SweepEncoder):
             node_dim=node_dim,
             heads=heads,
             rounds=rounds,
-            dual=False,
+            dual=dual,
             per_attr_dim=per_attr_dim,
             attr_hidden=attr_hidden,
             local_features=local_features,
@@ -80,8 +81,40 @@ class AssignmentSweepEncoder(SweepEncoder):
         if assign_feats is None:
             assign_feats = torch.zeros((n, NUM_ASSIGN_CHANNELS), dtype=fault_feats.dtype, device=device)
 
-        ctx = torch.cat([fault_feats, assign_feats.to(fault_feats.dtype)], dim=-1)
-        x = self.attr(data.gate_attrs, self.node_features(data, level, rlevel), ctx)
+        assign_f = assign_feats.to(device=device, dtype=fault_feats.dtype)
+        feats = self.node_features(data, level, rlevel)
+        if self.dual:
+            fault_edge = getattr(data, "fault_edge", None)
+            if fault_edge is None:
+                fault_edge = fault_feats.new_zeros(src.numel())
+            ctx_good = torch.cat([torch.zeros_like(fault_feats), assign_f], dim=-1)
+            ctx_faulty = torch.cat([fault_feats, assign_f], dim=-1)
+            x_good = self.attr(data.gate_attrs, feats, ctx_good)
+            x_faulty = self.attr(data.gate_attrs, feats, ctx_faulty)
+            good, _ = self.fwd(x_good, level, src, dst, self.edge_vectors(data, with_fault=False))
+            e = self.edge_vectors(data)
+            on_fault_net = fault_edge > 0.5
+            stuck = self.stuck_emb((fault_feats[src, 4] > 0.5).long())
+            faulty, a_fwd = self.fwd(
+                x_faulty, level, src, dst, e, source_override=stuck, override_mask=on_fault_net
+            )
+            cone = fanout_cone(data.edge_index, good.size(0), dst[on_fault_net])
+            faulty = torch.where(cone.unsqueeze(-1), faulty, good)
+            discrepancy = faulty - good
+            start = self.mix(torch.cat([good, faulty, discrepancy], dim=-1))
+            bwd, a_bwd = self.bwd(start, rlevel, dst, src, e)
+            self.last_attention = {"fwd": a_fwd.detach(), "bwd": a_bwd.detach()}
+            return {
+                "node_embs": self.out(torch.cat([faulty, bwd], dim=-1)),
+                "fwd": faulty,
+                "bwd": bwd,
+                "fwd_good": good,
+                "fwd_faulty": faulty,
+                "discrepancy": discrepancy,
+            }
+
+        ctx = torch.cat([fault_feats, assign_f], dim=-1)
+        x = self.attr(data.gate_attrs, feats, ctx)
         e = self.edge_vectors(data)
         for _ in range(self.rounds):
             fwd, a_fwd = self.fwd(x, level, src, dst, e)
@@ -194,6 +227,7 @@ class MaskedDiffusionATPG(nn.Module):
         slots: int = 4,
         local_features: bool = False,
         prop_cond: bool = False,
+        dual: bool = False,
     ) -> None:
         super().__init__()
         self.prop_cond = prop_cond
@@ -202,6 +236,7 @@ class MaskedDiffusionATPG(nn.Module):
             node_dim=node_dim,
             heads=sweep_heads,
             rounds=sweep_rounds,
+            dual=dual,
             local_features=local_features,
         )
         self.sp_head = nn.Sequential(
@@ -427,4 +462,5 @@ def build_diffusion_from_args(vocab: GateAttributeVocab, args: Any) -> MaskedDif
         slots=a.get("slots", 4),
         local_features=a.get("local_features", False),
         prop_cond=a.get("prop_cond", False),
+        dual=a.get("dual", False),
     )

@@ -175,8 +175,9 @@ PORT_BITS = "// input bits:"
 PORT_BITS_END = " ;"
 HINT = "// suggested inputs:"
 HINT_MAYBE = "// possibly needed:"
+HINT_ALT = "// alternative inputs:"
 HINT_OBSERVE = "// observe at:"
-HINT_STYLES = ("plain", "rich")
+HINT_STYLES = ("plain", "rich", "joint")
 # Rich hint thresholds, from the calibration of 2026-11-12 on v5 validation.
 # Care probability at or above RICH_SURE: 64% to 95% of those inputs are set
 # in most of the dataset's patterns; between RICH_MAYBE and RICH_SURE, 9% to
@@ -231,10 +232,31 @@ def rich_hint_text(rich: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def joint_hint_text(joint: Dict[str, Any], max_candidates: int = 3) -> str:
+    """Format top-k jointly consistent candidate vectors from a conditioned head.
+
+    The primary candidate sits on the ``HINT`` line, coherent alternatives follow on
+    ``HINT_ALT`` lines (preserving coupled-input combinations such as XOR pairs),
+    and high-confidence expected observation outputs sit on ``HINT_OBSERVE``.
+    """
+    candidates = [c for c in (joint.get("candidates") or []) if isinstance(c, dict)][:max_candidates]
+    lines = [hint_text(candidates[0]) if candidates else "none"]
+    for alt in candidates[1:]:
+        alt_txt = hint_text(alt)
+        if alt_txt != "none":
+            lines.append(f"{HINT_ALT} {alt_txt}")
+    outputs = joint.get("outputs") or {}
+    seen = [name for name, p in outputs.items() if p >= RICH_SURE][:RICH_OBSERVE_CAP]
+    if not seen and outputs:
+        seen = [max(outputs, key=outputs.get) + "?"]
+    if seen:
+        lines.append(f"{HINT_OBSERVE} " + " ".join(seen))
+    return "\n".join(lines)
+
+
 def load_hints(path, style: str = "plain") -> Dict[tuple, str]:
-    """``(netlist key, fault) -> hint text`` from the JSONL files that
-    ``atpgllm.graph.scripts.retest_hints`` writes (one file or a directory).
-    ``style="rich"`` needs rows written with their ``rich`` field."""
+    """``(netlist key, fault) -> hint text`` from JSONL files (one file or a directory).
+    ``style="rich"`` reads ``row["rich"]``; ``style="joint"`` reads ``row["joint"]``."""
     if style not in HINT_STYLES:
         raise ValueError(f"hint style must be one of {HINT_STYLES}")
     path = Path(path)
@@ -250,6 +272,10 @@ def load_hints(path, style: str = "plain") -> Dict[tuple, str]:
                     if "rich" not in row:
                         raise ValueError(f"{file} has no rich hints; build it again with retest_hints")
                     text = rich_hint_text(row["rich"])
+                elif style == "joint":
+                    if "joint" not in row:
+                        raise ValueError(f"{file} has no joint hints; export them with export_joint_hint_entry")
+                    text = joint_hint_text(row["joint"])
                 else:
                     text = hint_text(row["hint"])
                 hints[(row["netlist_key"], row["fault"])] = text

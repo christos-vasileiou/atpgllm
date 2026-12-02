@@ -98,6 +98,8 @@ def main() -> None:
     ap.add_argument("--rl-group-size", type=int, default=6)
     ap.add_argument("--rl-temp", type=float, default=0.85)
     ap.add_argument("--kl-coef", type=float, default=0.05)
+    ap.add_argument("--ar-v0", action="store_true", help="Conditioned joint autoregressive v0 pointer decoder.")
+    ap.add_argument("--init-explicit-ckpt", default="", help="Optional explicit SweepEncoder checkpoint to warm-start FaultFreeProgramTrunk.")
     ap.add_argument("--init-stage1", default="", help="Optional Stage 1 checkpoint to start RL directly.")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -139,7 +141,15 @@ def main() -> None:
             q_hidden=args.q_hidden,
             q_layers=args.q_layers,
             num_queries=args.num_queries,
+            ar_v0=args.ar_v0,
         ).to(device)
+        if args.init_explicit_ckpt and not args.init_stage1:
+            report = model.init_from_explicit_checkpoint(args.init_explicit_ckpt)
+            print(
+                f"[Explicit->Implicit transfer] loaded={report['loaded']} sliced={report['sliced']} "
+                f"skipped={len(report['skipped'])} from {args.init_explicit_ckpt}",
+                flush=True,
+            )
     else:
         model = NeuralMemoryProgramGenerator(
             vocab,
