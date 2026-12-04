@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ from atpgllm.training.inkling_kernels import (
     fused_linear_ce_loss,
     make_liger_flce_sft_trainer_class,
     patch_liger_fused_linear_ce,
+    sync_each_batch_for_static_graph,
 )
 
 
@@ -249,13 +251,78 @@ def test_liger_flce_sft_trainer_routes_through_ddp_wrapper_and_preserves_standar
     assert len(trainer._metrics["train"]["mean_token_accuracy"]) == 1
 
 
-def test_liger_flce_real_ddp_find_unused_and_looped_checkpointing():
-    """Reproduces the 555705 DDP failure (ModelOutput + looped checkpointed layers + find_unused_parameters=True)."""
+_TOY_VOCAB, _TOY_HIDDEN = 32, 16
+
+
+class Inkling2LoopTextModel(nn.Module):
+    """Toy looped decoder. The static graph gate matches this class name."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(_TOY_VOCAB, _TOY_HIDDEN)
+        self.loop_layer = nn.Linear(_TOY_HIDDEN, _TOY_HIDDEN)
+        self.out_layer = nn.Linear(_TOY_HIDDEN, _TOY_HIDDEN)
+
+    def forward(self, input_ids=None, **kwargs):
+        from torch.utils.checkpoint import checkpoint as grad_checkpoint
+
+        h = self.embed(input_ids)
+        for _ in range(3):
+            h = grad_checkpoint(lambda x: torch.relu(self.loop_layer(x)), h, use_reentrant=False)
+        h = grad_checkpoint(lambda x: self.out_layer(x), h, use_reentrant=False)
+        return SimpleNamespace(last_hidden_state=h)
+
+
+class _ToyLoopedVLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.config = SimpleNamespace(
+            final_logit_softcapping=30.0,
+            logits_scaling=1.0,
+            get_text_config=lambda: SimpleNamespace(final_logit_softcapping=30.0, logits_scaling=1.0),
+        )
+        self.model = Inkling2LoopTextModel()
+        self.lm_head = nn.Linear(_TOY_HIDDEN, _TOY_VOCAB, bias=False)
+        self.unused_proj = nn.Linear(_TOY_HIDDEN, _TOY_HIDDEN)
+
+    def get_decoder(self):
+        return self.model
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    def forward(self, input_ids=None, labels=None, **kwargs):
+        h = self.model(input_ids=input_ids).last_hidden_state
+        logits = torch.tanh(self.lm_head(h).float() / 30.0) * 30.0
+        loss = F.cross_entropy(logits[:, :-1].reshape(-1, _TOY_VOCAB), labels[:, 1:].reshape(-1), ignore_index=-100)
+        return SimpleNamespace(loss=loss, logits=logits)
+
+
+class _FakeBaseTrainer:
+    def __init__(self, model=None, args=None):
+        self.model = model
+        self.args = args if args is not None else SimpleNamespace(average_tokens_across_devices=False)
+        self.accelerator = SimpleNamespace(
+            num_processes=1,
+            gather_for_metrics=lambda x: x.unsqueeze(0),
+        )
+        self._metrics = {"train": {"mean_token_accuracy": []}, "eval": {"mean_token_accuracy": []}}
+        self._total_train_tokens = 0
+        self._tp_size = 1
+
+
+def _toy_batch():
+    input_ids = torch.randint(0, _TOY_VOCAB, (2, 10))
+    labels = input_ids.clone()
+    labels[:, :4] = -100
+    return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids), "labels": labels}
+
+
+@contextmanager
+def _single_rank_gloo():
     import os
     import socket
     import torch.distributed as dist
-    from torch.nn.parallel import DistributedDataParallel
-    from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
@@ -266,76 +333,100 @@ def test_liger_flce_real_ddp_find_unused_and_looped_checkpointing():
     os.environ["MASTER_PORT"] = str(port)
     dist.init_process_group("gloo", rank=0, world_size=1)
     try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+def test_liger_flce_real_ddp_find_unused_and_looped_checkpointing():
+    """Reproduces the 555705 DDP failure (ModelOutput + looped checkpointed layers + find_unused_parameters=True)."""
+    from torch.nn.parallel import DistributedDataParallel
+
+    with _single_rank_gloo():
         torch.manual_seed(11)
-        vocab, hidden = 32, 16
-
-        class Inkling2LoopTextModel(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.embed = nn.Embedding(vocab, hidden)
-                self.loop_layer = nn.Linear(hidden, hidden)
-                self.out_layer = nn.Linear(hidden, hidden)
-
-            def forward(self, input_ids=None, **kwargs):
-                h = self.embed(input_ids)
-                for _ in range(3):
-                    h = grad_checkpoint(lambda x: torch.relu(self.loop_layer(x)), h, use_reentrant=False)
-                h = grad_checkpoint(lambda x: self.out_layer(x), h, use_reentrant=False)
-                return SimpleNamespace(last_hidden_state=h)
-
-        class _ToyLoopedVLM(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.config = SimpleNamespace(
-                    final_logit_softcapping=30.0,
-                    logits_scaling=1.0,
-                    get_text_config=lambda: SimpleNamespace(final_logit_softcapping=30.0, logits_scaling=1.0),
-                )
-                self.model = Inkling2LoopTextModel()
-                self.lm_head = nn.Linear(hidden, vocab, bias=False)
-                self.unused_proj = nn.Linear(hidden, hidden)
-
-            def get_decoder(self):
-                return self.model
-
-            def get_output_embeddings(self):
-                return self.lm_head
-
-            def forward(self, input_ids=None, labels=None, **kwargs):
-                h = self.model(input_ids=input_ids).last_hidden_state
-                logits = torch.tanh(self.lm_head(h).float() / 30.0) * 30.0
-                loss = F.cross_entropy(logits[:, :-1].reshape(-1, vocab), labels[:, 1:].reshape(-1), ignore_index=-100)
-                return SimpleNamespace(loss=loss, logits=logits)
-
-        class _FakeBaseTrainer:
-            def __init__(self, model):
-                self.model = model
-                self.args = SimpleNamespace(average_tokens_across_devices=False)
-                self.accelerator = SimpleNamespace(
-                    num_processes=1,
-                    gather_for_metrics=lambda x: x.unsqueeze(0),
-                )
-                self._metrics = {"train": {"mean_token_accuracy": []}, "eval": {"mean_token_accuracy": []}}
-                self._total_train_tokens = 0
-                self._tp_size = 1
-
-        base = _ToyLoopedVLM()
-        ddp = DistributedDataParallel(base, find_unused_parameters=True)
-        TrainerCls = make_liger_flce_sft_trainer_class(_FakeBaseTrainer)
-        trainer = TrainerCls(ddp)
+        ddp = DistributedDataParallel(_ToyLoopedVLM(), find_unused_parameters=True)
+        trainer = make_liger_flce_sft_trainer_class(_FakeBaseTrainer)(ddp)
 
         for _ in range(2):
-            input_ids = torch.randint(0, vocab, (2, 10))
-            labels = input_ids.clone()
-            labels[:, :4] = -100
-            loss = trainer.compute_loss(
-                ddp, {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids), "labels": labels}
-            )
+            loss = trainer.compute_loss(ddp, _toy_batch())
             loss.backward()
             ddp.zero_grad()
         assert getattr(ddp, "_inkling_static_graph_set", False) is True
-    finally:
-        dist.destroy_process_group()
+
+
+def test_static_graph_first_backward_under_no_sync_fails():
+    """Pins the cause of juno job 555999.
+
+    The first static graph backward inside ``no_sync`` (gradient accumulation) trips the
+    DDP reducer assert. If a newer PyTorch makes this pass, sync_each_batch_for_static_graph
+    may no longer be needed.
+    """
+    from torch.nn.parallel import DistributedDataParallel
+
+    with _single_rank_gloo():
+        torch.manual_seed(11)
+        ddp = DistributedDataParallel(_ToyLoopedVLM(), find_unused_parameters=True)
+        trainer = make_liger_flce_sft_trainer_class(_FakeBaseTrainer)(ddp)
+        with ddp.no_sync():
+            loss = trainer.compute_loss(ddp, _toy_batch())
+            with pytest.raises(RuntimeError, match="expect_autograd_hooks_"):
+                loss.backward()
+
+
+def test_static_graph_with_every_micro_batch_synced_matches_plain_accumulation():
+    """With sync_each_batch the Trainer never enters ``no_sync``: accumulated gradients stay exact."""
+    import copy
+
+    from torch.nn.parallel import DistributedDataParallel
+
+    with _single_rank_gloo():
+        torch.manual_seed(11)
+        base = _ToyLoopedVLM()
+        reference = copy.deepcopy(base)
+        ddp = DistributedDataParallel(base, find_unused_parameters=True)
+        TrainerCls = make_liger_flce_sft_trainer_class(_FakeBaseTrainer)
+        trainer, ref_trainer = TrainerCls(ddp), TrainerCls(reference)
+
+        for _ in range(2):  # two optimizer steps of two micro-batches each
+            for _ in range(2):
+                batch = _toy_batch()
+                trainer.compute_loss(ddp, batch).backward()
+                ref_trainer.compute_loss(reference, batch).backward()
+            for (name, p), p_ref in zip(base.named_parameters(), reference.parameters()):
+                assert (p.grad is None) == (p_ref.grad is None), name
+                if p.grad is not None:
+                    assert torch.allclose(p.grad, p_ref.grad, atol=1e-6), name
+            ddp.zero_grad()
+            reference.zero_grad()
+        assert getattr(ddp, "_inkling_static_graph_set", False) is True
+
+
+def test_liger_flce_trainer_sets_sync_each_batch_for_inkling(tmp_path):
+    from transformers import TrainingArguments
+
+    args = TrainingArguments(output_dir=str(tmp_path), gradient_accumulation_steps=32, report_to=[], use_cpu=True)
+    TrainerCls = make_liger_flce_sft_trainer_class(_FakeBaseTrainer)
+    TrainerCls(model=_ToyLoopedVLM(), args=args)
+    assert args.accelerator_config.gradient_accumulation_kwargs == {"sync_each_batch": True}
+
+    # The Trainer adds num_steps=1 when it builds the Accelerator. A second trainer on the
+    # same args must drop it, or transformers rejects num_steps with accumulation > 1.
+    args.accelerator_config.gradient_accumulation_kwargs["num_steps"] = 1
+    TrainerCls(model=_ToyLoopedVLM(), args=args)
+    assert args.accelerator_config.gradient_accumulation_kwargs == {"sync_each_batch": True}
+
+
+def test_sync_each_batch_only_for_inkling_with_accumulation(tmp_path):
+    from transformers import TrainingArguments
+
+    no_accumulation = TrainingArguments(output_dir=str(tmp_path), gradient_accumulation_steps=1, report_to=[], use_cpu=True)
+    assert not sync_each_batch_for_static_graph(_ToyLoopedVLM(), no_accumulation)
+    assert no_accumulation.accelerator_config.gradient_accumulation_kwargs is None
+
+    accumulation = TrainingArguments(output_dir=str(tmp_path), gradient_accumulation_steps=32, report_to=[], use_cpu=True)
+    assert not sync_each_batch_for_static_graph(nn.Linear(2, 2), accumulation)
+    assert not sync_each_batch_for_static_graph("thinkingmachines/TML-d24-varloop-research", accumulation)
+    assert accumulation.accelerator_config.gradient_accumulation_kwargs is None
 
 
 def test_convert_inkling_lora_for_vllm(tmp_path):

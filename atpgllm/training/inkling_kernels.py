@@ -681,6 +681,40 @@ def patch_liger_fused_linear_ce(model: nn.Module) -> bool:
     return True
 
 
+def sync_each_batch_for_static_graph(model: Any, training_args: Any) -> bool:
+    """Make the Trainer all-reduce DDP gradients on every micro-batch for looped Inkling models.
+
+    ``LigerFLCESFTTrainer.compute_loss`` puts DDP in static graph mode for these models.
+    In its first backward pass, static graph DDP all-reduces every gradient at the end of
+    the pass, even inside ``no_sync``. With gradient accumulation the Trainer runs every
+    micro-batch but the last of a step inside ``no_sync``, where DDP never prepares the
+    reducer for a backward pass, so that all-reduce fails with ``expect_autograd_hooks_
+    INTERNAL ASSERT FAILED`` (juno job 555999). ``sync_each_batch`` keeps the Trainer out
+    of ``no_sync`` (transformers 5 reads it per micro-batch). Only the LoRA gradients are
+    all-reduced, so the extra traffic is small.
+
+    Must run before the Trainer builds its Accelerator. Returns True when the flag was set.
+    """
+    if not isinstance(model, nn.Module) or training_args is None:
+        return False
+    if getattr(training_args, "gradient_accumulation_steps", 1) <= 1:
+        return False
+    # compute_loss only turns on static graph for a DDP-wrapped model.
+    if getattr(training_args, "fsdp", None) or getattr(training_args, "deepspeed", None):
+        return False
+    accelerator_config = getattr(training_args, "accelerator_config", None)
+    if accelerator_config is None or not _find_inkling_text_models(model):
+        return False
+    # The Trainer writes num_steps=1 into this dict when it builds the Accelerator, and
+    # rejects num_steps together with gradient_accumulation_steps > 1, so start fresh.
+    grad_acc_kwargs = {
+        k: v for k, v in (accelerator_config.gradient_accumulation_kwargs or {}).items() if k != "num_steps"
+    }
+    grad_acc_kwargs["sync_each_batch"] = True
+    accelerator_config.gradient_accumulation_kwargs = grad_acc_kwargs
+    return True
+
+
 def make_liger_flce_sft_trainer_class(base_trainer_cls):
     """Build an SFTTrainer subclass that computes shifted loss via LigerFusedLinearCrossEntropyLoss.
 
@@ -690,6 +724,13 @@ def make_liger_flce_sft_trainer_class(base_trainer_cls):
 
     class LigerFLCESFTTrainer(base_trainer_cls):
         def __init__(self, *args, **kwargs):
+            model = kwargs.get("model", args[0] if args else None)
+            training_args = kwargs.get("args", args[1] if len(args) > 1 else None)
+            if sync_each_batch_for_static_graph(model, training_args):
+                print(
+                    "[InklingKernels] Looped Inkling layers use DDP static graph: gradients are "
+                    "all-reduced on every micro-batch (sync_each_batch=True)."
+                )
             super().__init__(*args, **kwargs)
             patch_liger_fused_linear_ce(self.model)
 
