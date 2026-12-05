@@ -290,6 +290,11 @@ class ContextLengthHistogramCallback(TrainerCallback):
     def on_save(self, args, state, control, **kwargs):
         if not self.context_lengths:
             return
+        # Only global rank 0 writes. Ranks on different nodes creating the same
+        # file on shared storage can fail with EEXIST (juno 563488 died this way
+        # at the checkpoint-30 save and the other ranks hung in the next collective).
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return
 
         checkpoint_dir = os.path.join(
             args.output_dir, f"checkpoint-{state.global_step}"
