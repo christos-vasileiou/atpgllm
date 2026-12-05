@@ -243,3 +243,33 @@ def test_gdpo_gate_evaluates_a_round_whose_job_ended_before_its_evaluation(run_r
 def test_no_gate_means_no_check(run_rft, tmp_path):
     r = gated_run(run_rft, tmp_path, {}, gate=None)
     run_rft.gdpo_gate(r, 2, "a2")
+
+
+def _adapter(tmp_path, name, architectures):
+    base = tmp_path / f"{name}_base"
+    base.mkdir()
+    (base / "config.json").write_text(json.dumps({"architectures": architectures}))
+    adapter = tmp_path / name
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(base)}))
+    return adapter
+
+
+def test_merge_export_skips_inkling_adapters(run_rft, monkeypatch, tmp_path):
+    def no_run(*args, **kwargs):
+        raise AssertionError("an Inkling adapter must not be exported")
+
+    monkeypatch.setattr(run_rft, "run", no_run)
+    monkeypatch.setattr(run_rft, "wait_for_free_gpus", no_run)
+    adapter = _adapter(tmp_path, "tml", ["Inkling2LoopForConditionalGeneration"])
+    assert run_rft.merge_export(None, adapter, "round_0_export") is None
+
+
+def test_merge_export_still_exports_other_adapters(run_rft, monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(run_rft, "run", lambda cmd, logfile, env=None: calls.append(cmd))
+    monkeypatch.setattr(run_rft, "wait_for_free_gpus", lambda plan: None)
+    r = type("R", (), {"plan": {"gpus": [0]}, "path": lambda self, *p: tmp_path.joinpath(*p)})()
+    adapter = _adapter(tmp_path, "granite", ["GraniteForCausalLM"])
+    assert run_rft.merge_export(r, adapter, "round_0_export") == str(tmp_path / "granite_merged_bf16")
+    assert len(calls) == 1

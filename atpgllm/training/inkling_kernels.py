@@ -257,6 +257,34 @@ def _find_inkling_text_models(model: nn.Module) -> list[nn.Module]:
     return [m for m in model.modules() if m.__class__.__name__ == "Inkling2LoopTextModel"]
 
 
+def is_inkling_checkpoint(model_name_or_path: str | os.PathLike) -> bool:
+    """True when a checkpoint's ``config.json`` names an Inkling2 architecture (e.g. TML-d24-varloop).
+
+    Reads only ``config.json``: from a local directory, else through the Hub cache
+    (no download under ``HF_HUB_OFFLINE``). An unreadable config counts as not Inkling.
+    """
+    import json
+
+    path = Path(model_name_or_path)
+    if path.is_dir():
+        config_file = path / "config.json"
+    else:
+        from huggingface_hub import hf_hub_download
+
+        try:  # the cache first: compute nodes may have no network
+            config_file = Path(hf_hub_download(str(model_name_or_path), "config.json", local_files_only=True))
+        except Exception:
+            try:
+                config_file = Path(hf_hub_download(str(model_name_or_path), "config.json"))
+            except Exception:
+                return False
+    try:
+        architectures = json.loads(config_file.read_text()).get("architectures") or []
+    except (OSError, ValueError):
+        return False
+    return any(str(name).startswith("Inkling2") for name in architectures)
+
+
 def patch_inkling_flex_attention(
     model: nn.Module,
     *,

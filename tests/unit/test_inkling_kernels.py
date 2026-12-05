@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -454,3 +455,34 @@ def test_convert_inkling_lora_for_vllm(tmp_path):
     assert "base_model.model.model.llm.layers.0.attn.gate_attn.lora_A.weight" in out_w
     assert "base_model.model.model.llm.layers.0.attn.wo_ud.lora_B.weight" in out_w
     assert out_cfg["target_modules"] == ["wq_du", "wo_ud", "gate_attn"]
+
+
+def _checkpoint(tmp_path, name, architectures):
+    import json
+
+    path = tmp_path / name
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps({"architectures": architectures}))
+    return path
+
+
+def test_is_inkling_checkpoint_reads_the_architecture(tmp_path, monkeypatch):
+    from atpgllm.training.inkling_kernels import is_inkling_checkpoint
+
+    assert is_inkling_checkpoint(_checkpoint(tmp_path, "tml", ["Inkling2LoopForConditionalGeneration"]))
+    assert is_inkling_checkpoint(str(_checkpoint(tmp_path, "inkling2", ["Inkling2ForConditionalGeneration"])))
+    assert not is_inkling_checkpoint(_checkpoint(tmp_path, "granite", ["GraniteForCausalLM"]))
+    assert not is_inkling_checkpoint(tmp_path / "missing_dir_is_read_as_a_hub_id")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    assert not is_inkling_checkpoint("nobody/not-a-cached-model")
+
+
+def test_inkling_adapters_are_served_with_lora_not_merged(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "star"))
+    sys.modules.pop("rationalize", None)
+    import rationalize
+
+    assert not rationalize.serve_merged_export(str(_checkpoint(tmp_path, "tml", ["Inkling2LoopForConditionalGeneration"])))
+    assert rationalize.serve_merged_export(str(_checkpoint(tmp_path, "granite", ["GraniteForCausalLM"])))

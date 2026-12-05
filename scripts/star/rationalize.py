@@ -255,6 +255,21 @@ def _sample_modes(strategy, problems, modes, tokenizer, sink, *, seed, batch_pro
                   f"{time.time() - t:.0f} s", flush=True)
 
 
+def serve_merged_export(base) -> bool:
+    """Whether an adapter on ``base`` may be served as a merged bf16 export.
+
+    Not for Inkling2 checkpoints. vLLM loads every Inkling2 architecture through its
+    ``inkling2`` quantization method (NVFP4 routed experts from
+    ``hf_quant_config.json``, every other layer bf16), and a merged export keeps the
+    ModelOpt ``quantization_config`` without that file. The original checkpoint with the
+    converted LoRA is also the model that was trained: its LoRA targets are the bf16
+    attention projections.
+    """
+    from atpgllm.training.inkling_kernels import is_inkling_checkpoint
+
+    return not is_inkling_checkpoint(base)
+
+
 def build_strategy(adapter, *, num_samples, temperature, top_p, max_tool_rounds, max_model_len,
                    max_generated_tokens, seed, tp_size=1, gpu_memory_utilization=0.9,
                    merge_dequant=True, tool_workers=16):
@@ -279,7 +294,9 @@ def build_strategy(adapter, *, num_samples, temperature, top_p, max_tool_rounds,
     base = local_model(json.loads((adapter / "adapter_config.json").read_text())["base_model_name_or_path"])
     tokenizer = AutoTokenizer.from_pretrained(base, trust_remote_code=True)
     serving = "lora"
-    if merge_dequant:
+    if merge_dequant and not serve_merged_export(base):
+        print("[star] Inkling base: serving the adapter with LoRA on the original checkpoint", flush=True)
+    elif merge_dequant:
         try:
             merged = resolve_merged_bf16_dir(adapter)
             serving = "merged_bf16"

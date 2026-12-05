@@ -237,7 +237,22 @@ def select_validation(r):
     return str(target)
 
 
+def inkling_adapter(adapter):
+    """True when the adapter's base is an Inkling2 checkpoint, which is served with LoRA, never merged."""
+    config = Path(adapter) / "adapter_config.json"
+    if not config.is_file():
+        return False
+    base = json.loads(config.read_text()).get("base_model_name_or_path")
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from atpgllm.training.inkling_kernels import is_inkling_checkpoint
+    return bool(base) and is_inkling_checkpoint(base)
+
+
 def merge_export(r, adapter, name):
+    if inkling_adapter(adapter):
+        log(f"{name}: Inkling base, served with LoRA on the original checkpoint; no merged export")
+        return None
     # One export per model before the shards start; four at once would race.
     code = ("import sys; from pathlib import Path; sys.path.insert(0, 'scripts/eval'); "
             "from evaluate_model import resolve_merged_bf16_dir; "
