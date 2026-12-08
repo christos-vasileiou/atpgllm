@@ -250,8 +250,12 @@ class RepairSearch:
         blockers: List[Blocker] = []
         propagation = controlling = 0.0
         if reading.activated and not reading.detected:
+            good, bad = data["Good Machine"], data["Bad Machine"]
+            if not all(n in good for n in self.graph.cone(self.fault_net)):
+                full_data = json.loads(self.simulate_table(dict(vector)))
+                good, bad = full_data["Good Machine"], full_data["Bad Machine"]
             blockers, propagation, controlling = blocking_side_inputs(
-                self.graph, data["Good Machine"], data["Bad Machine"], self.fault_net)
+                self.graph, good, bad, self.fault_net)
         elif reading.detected:
             propagation = controlling = 1.0
         return Observation(dict(vector), snapshot, reading, tuple(blockers), propagation, controlling)

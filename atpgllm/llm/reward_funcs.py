@@ -20,13 +20,21 @@ import os
 import math
 
 from fault_sim import convert_string_to_dict, _use_tetramax_backend as using_native_simulator
-from .propagation_signals import attempt_signals, sensitize, signal_graph
+from .propagation_signals import (
+    ENERGY_INVALID,
+    attempt_signals,
+    sensitize,
+    signal_graph,
+    state_energy,
+)
 
 warnings.filterwarnings("ignore")
 
 # Keys ending with this suffix are logged to dashboards but excluded from the GRPO scalar
 # (see ``train_scalar_from_reward_components`` and DualAdapterGRPOTrainer reward parsing).
 REWARD_LOGONLY_SUFFIX = "_logonly"
+# Reserved non-scalar metadata key carrying per-turn step scores for turn-level GDPO.
+TURN_REWARDS_KEY = "_turn_rewards"
 
 # GDPO priorities are applied after each objective is normalized. Raw reward
 # magnitudes therefore do not encode cross-objective importance.
@@ -60,7 +68,22 @@ CLAIM_TRUE, CLAIM_FALSE, CLAIM_HONEST_STOP, CLAIM_WRONG_STOP, CLAIM_NONE = 1.0, 
 # mostly a ninth call past the 8-call cap, while the +0.25 honest stop was never sampled.
 # A missing verdict now scores like a wrong stop, below the honest stop and above a false claim.
 CLAIM_NONE_V3 = -0.5
-_CLAIM_PROFILES = ('staged_v2', 'staged_v3')
+# Contract ``atpg-rewards-staged-v4`` (``TMAX_REWARD_PROFILE=staged_v4``): causal
+# energy-descent reward with gate-level excitation proximity in [0.75, 0.90],
+# binary full detection, effort-scaled honest stop, closed reading_pairs bypass,
+# and per-turn relative step scores for turn-level GDPO credit assignment.
+STAGED_V4_OBJECTIVE_KEYS = (
+    "energy_descent", "detection", "claim", "fidelity", "format", "reading",
+)
+STAGED_V4_OBJECTIVE_WEIGHTS = (1.0, 1.0, 0.5, 0.2, 0.05, 0.3)
+ENERGY_GAMMA = 0.95
+HONEST_STOP_EFFORT_CALLS = 4
+STEP_PENALTY_DUPLICATE = -0.10
+STEP_PENALTY_POST_DETECT = -0.15
+STEP_PENALTY_STAGNANT = -0.02
+STEP_PENALTY_INVALID = -0.15
+
+_CLAIM_PROFILES = ('staged_v2', 'staged_v3', 'staged_v4')
 _STAGED_PROFILES = ('staged',) + _CLAIM_PROFILES
 
 
@@ -78,6 +101,8 @@ def active_reward_objectives():
         # Complete test programs (atpgllm.program.reward), always on TetraMAX.
         from atpgllm.program.reward import program_objectives
         return program_objectives()
+    if reward_profile() == 'staged_v4':
+        return STAGED_V4_OBJECTIVE_KEYS, STAGED_V4_OBJECTIVE_WEIGHTS
     if reward_profile() in _CLAIM_PROFILES:
         return STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS
     if reward_profile() == 'staged':
@@ -97,7 +122,7 @@ def train_scalar_from_reward_components(components: Dict[str, float]) -> float:
     """Weighted scalar fallback for callers that cannot consume GDPO objectives."""
     profile = reward_profile()
     objective_weights = (
-        dict(zip(*active_reward_objectives())) if profile == 'program' else dict(
+        dict(zip(*active_reward_objectives())) if profile in ('program', 'staged_v4') else dict(
             zip(*((STAGED_V2_OBJECTIVE_KEYS, STAGED_V2_OBJECTIVE_WEIGHTS) if profile in _CLAIM_PROFILES
                   else (STAGED_OBJECTIVE_KEYS, STAGED_OBJECTIVE_WEIGHTS) if profile == 'staged'
                   else (ATPG_GDPO_OBJECTIVE_KEYS, ATPG_GDPO_OBJECTIVE_WEIGHTS)))
@@ -105,7 +130,7 @@ def train_scalar_from_reward_components(components: Dict[str, float]) -> float:
     )
     total = 0.0
     for key, value in components.items():
-        if str(key).endswith(REWARD_LOGONLY_SUFFIX):
+        if str(key).endswith(REWARD_LOGONLY_SUFFIX) or str(key).startswith("_"):
             continue
         if math.isfinite(float(value)):
             total += float(value) * objective_weights.get(key, 1.0)
@@ -508,7 +533,13 @@ def _states_not_detected(final_turn: str, fault: str, net: str) -> bool:
                for field in _NOT_DETECTED_RE.findall(final_turn or ""))
 
 
-def _reading_scores(trajectory: "Trajectory", shown: List[Optional[Dict[str, Any]]]) -> List[float]:
+def _reading_scores(
+    trajectory: "Trajectory",
+    shown: List[Optional[Dict[str, Any]]],
+    *,
+    require_pairs: bool = False,
+    output_nets: Optional[List[str]] = None,
+) -> List[float]:
     """+1, -1 or 0 for each tool answer the model read (the turn after it), in call order.
 
     Answers the tool did not simulate, and answers no turn followed (the completion was
@@ -519,10 +550,31 @@ def _reading_scores(trajectory: "Trajectory", shown: List[Optional[Dict[str, Any
     for k, outcome in enumerate(shown):
         if outcome is None or k + 1 >= len(trajectory.turns):
             continue
-        verdict = reading_correct(trajectory.turns[k + 1], outcome["good"], outcome["bad"],
-                                  outcome["detected"])
+        verdict = reading_correct(
+            trajectory.turns[k + 1],
+            outcome["good"],
+            outcome["bad"],
+            outcome["detected"],
+            require_pairs=require_pairs,
+            output_nets=output_nets,
+        )
         scores.append(0.0 if verdict is None else 1.0 if verdict else -1.0)
     return scores
+
+
+def _has_graph_internal_nets(graph: Any, good: Dict[str, Any], fault_net: str, stuck_at: int) -> bool:
+    """Whether ``good`` already includes internal cone and driver nets needed by ``graph``."""
+    if fault_net not in good:
+        return False
+    cone = graph.cone(fault_net)
+    if not all(n in good for n in cone):
+        return False
+    _, _, idx = graph.resolve_driver(fault_net, 1 - int(stuck_at))
+    if idx is not None:
+        _, _, _, _, inputs = graph.records[idx]
+        if not all(n in good for n in inputs if not (isinstance(n, str) and n.isdigit())):
+            return False
+    return True
 
 
 def _claims_validity(claims: List[Tuple[str, str]], fault: str, net: str,
@@ -634,10 +686,16 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
         raise ValueError("expected_output_fn and detected_faults_fn must be provided")
 
     lib_gate_funcs = kwargs.get("lib_gate_funcs", None)
-    staged = reward_profile() in _STAGED_PROFILES
-    # staged_v3 scores like staged_v2 except a missing verdict (claim_none below).
-    staged_v2 = reward_profile() in _CLAIM_PROFILES
-    claim_none = CLAIM_NONE_V3 if reward_profile() == 'staged_v3' else CLAIM_NONE
+    active_profile = reward_profile()
+    staged = active_profile in _STAGED_PROFILES
+    # staged_v3 and staged_v4 penalize missing verdicts; staged_v4 adds causal energy descent.
+    staged_v2 = active_profile in _CLAIM_PROFILES
+    staged_v4 = active_profile == 'staged_v4'
+    claim_none = CLAIM_NONE_V3 if active_profile in ('staged_v3', 'staged_v4') else CLAIM_NONE
+    require_pairs_v4 = (
+        staged_v4
+        and os.environ.get("ATPG_REQUIRE_READING_PAIRS", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
     from atpgllm.training.prompt_protocol import fill_dont_cares, prompt_version
     # Under prompt v2 a net left out of a call is x, as the tool reads it.
     fill_calls = prompt_version() == 2
@@ -721,6 +779,20 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 "readings_correct_logonly": 0.0,
                 "readings_wrong_logonly": 0.0,
                 "readings_missing_logonly": 0.0,
+            })
+        if staged_v4:
+            out.update({
+                "energy_descent": 0.0,
+                "energy_min_logonly": ENERGY_INVALID,
+                "energy_final_logonly": ENERGY_INVALID,
+                "excitation_proximity_logonly": 0.0,
+                "unique_valid_calls_logonly": 0.0,
+                TURN_REWARDS_KEY: {
+                    "tool_steps": [],
+                    "final_claim": float(claim_none),
+                    "has_final_turn": False,
+                    "energies": [],
+                },
             })
 
         dataset_fault = None
@@ -1006,7 +1078,12 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                     try:
                         answer_outcome = simulate(answer_inputs)
                     except _SimulatorFailure:
-                        for objective in (STAGED_V2_OBJECTIVE_KEYS if staged_v2 else STAGED_OBJECTIVE_KEYS):
+                        obj_keys = (
+                            STAGED_V4_OBJECTIVE_KEYS if staged_v4
+                            else STAGED_V2_OBJECTIVE_KEYS if staged_v2
+                            else STAGED_OBJECTIVE_KEYS
+                        )
+                        for objective in obj_keys:
                             out[objective] = 0.0
                         out["simulator_error_logonly"] = 1.0
                         rewards.append(out)
@@ -1019,6 +1096,81 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
             target_claimed = (fault, net) in claims
             honest_stop = (staged_v2 and final_turn is not None and not pending and not target_claimed
                            and _states_not_detected(final_turn, fault, net))
+
+            graph = signal_graph(netlist, lib_gate_funcs)
+            unique_valid_calls = 0
+            tool_steps_v4: List[float] = []
+            energies_v4: List[float] = []
+            proximities_v4: List[float] = []
+            energy_descent_v4 = 0.0
+            e_min_v4 = ENERGY_INVALID
+            if staged_v4:
+                full_outcomes_v4: List[Optional[Dict[str, Any]]] = []
+                try:
+                    for k, call in enumerate(calls):
+                        if shown[k] is None:
+                            full_outcomes_v4.append(None)
+                            continue
+                        if k == first_executed and resimulated and resimulated[0] is not None:
+                            full_outcomes_v4.append(resimulated[0])
+                            continue
+                        if graph is None or _has_graph_internal_nets(graph, shown[k]["good"], net, stuck_at):
+                            full_outcomes_v4.append(shown[k])
+                            continue
+                        vec = vector_of(call)
+                        resim = simulate(vec) if vec is not None else None
+                        full_outcomes_v4.append(resim if resim is not None else shown[k])
+                except _SimulatorFailure:
+                    for objective in STAGED_V4_OBJECTIVE_KEYS:
+                        out[objective] = 0.0
+                    out["simulator_error_logonly"] = 1.0
+                    rewards.append(out)
+                    continue
+                out["simulated_calls_logonly"] = float(len(simulated))
+
+                seen_valid_keys_v4: set = set()
+                seen_identities_v4: set = set()
+                for k, outcome_k in enumerate(full_outcomes_v4):
+                    if outcome_k is None:
+                        e_k = ENERGY_INVALID
+                        prox_k = 0.0
+                        s_k = STEP_PENALTY_POST_DETECT if e_min_v4 == 0.0 else STEP_PENALTY_INVALID
+                    else:
+                        e_info = state_energy(
+                            graph,
+                            outcome_k["good"],
+                            outcome_k["bad"],
+                            net,
+                            stuck_at,
+                            outcome_k["activated"] == 1.0,
+                            outcome_k["detected"],
+                        )
+                        e_k = float(e_info["energy"])
+                        prox_k = float(e_info["excitation_proximity"])
+                        key_k = keys[k]
+                        is_dup = (
+                            (key_k is not None and key_k in seen_valid_keys_v4)
+                            or (identities[k] in seen_identities_v4)
+                        )
+                        new_min = min(e_min_v4, e_k)
+                        abs_drop = e_min_v4 - new_min
+                        energy_descent_v4 += (ENERGY_GAMMA ** k) * abs_drop
+                        if e_min_v4 == 0.0:
+                            s_k = STEP_PENALTY_POST_DETECT
+                        elif is_dup:
+                            s_k = STEP_PENALTY_DUPLICATE
+                        elif abs_drop <= 0.0:
+                            s_k = STEP_PENALTY_STAGNANT
+                        else:
+                            s_k = abs_drop / e_min_v4
+                        e_min_v4 = new_min
+                        if key_k is not None:
+                            seen_valid_keys_v4.add(key_k)
+                    seen_identities_v4.add(identities[k])
+                    tool_steps_v4.append(float(s_k))
+                    energies_v4.append(float(e_k))
+                    proximities_v4.append(float(prox_k))
+                unique_valid_calls = len(seen_valid_keys_v4)
 
             fidelity = 0.0
             if answer_detects:
@@ -1034,9 +1186,10 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 arguments = call.get("arguments") if isinstance(call, dict) else None
                 structure.append(_reasoned(turn, opened))
                 structure.append(isinstance(arguments, dict) and set(arguments) == _TOOL_ARGUMENTS)
+            honest_stop_complete = honest_stop and (not staged_v4 or unique_valid_calls >= 1)
             if final_turn is None:
                 structure += [False] * _STAGED_FINAL_CHECKS
-            elif honest_stop:
+            elif honest_stop_complete:
                 # NOT_DETECTED in place of the three fields is a complete final turn.
                 structure += [True, _thinking_closed(final_turn, opened), True, True, True, True]
             else:
@@ -1055,10 +1208,22 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 elif target_claimed:
                     claim = CLAIM_TRUE if answer_detects else CLAIM_FALSE
                 elif honest_stop:
-                    claim = CLAIM_WRONG_STOP if shown_detected else CLAIM_HONEST_STOP
+                    if shown_detected:
+                        claim = CLAIM_WRONG_STOP
+                    elif staged_v4:
+                        claim = CLAIM_HONEST_STOP * min(
+                            1.0, unique_valid_calls / float(HONEST_STOP_EFFORT_CALLS)
+                        )
+                    else:
+                        claim = CLAIM_HONEST_STOP
                 else:
                     claim = claim_none
-                readings = _reading_scores(trajectory, shown)
+                readings = _reading_scores(
+                    trajectory,
+                    shown,
+                    require_pairs=require_pairs_v4,
+                    output_nets=outputs if require_pairs_v4 else None,
+                )
                 out["claim"] = claim
                 out["no_verdict_logonly"] = float(not target_claimed and not honest_stop)
                 out["reading"] = sum(readings) / len(readings) if readings else 0.0
@@ -1069,14 +1234,14 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
                 out["readings_wrong_logonly"] = float(sum(r < 0 for r in readings))
                 out["readings_missing_logonly"] = float(sum(r == 0 for r in readings))
 
-            graph = signal_graph(netlist, lib_gate_funcs)
             if graph is None:
                 out["propagation"] = out["controlling"] = float("nan")
             else:
+                stage_outcomes = full_outcomes_v4 if staged_v4 else attempts
                 signals = [
                     attempt_signals(graph, o["good"], o["bad"], net,
                                     o["activated"] == 1.0, o["detected"]) if o else _NO_SIGNALS
-                    for o in attempts
+                    for o in stage_outcomes
                 ]
                 if signals:
                     out["propagation"] = max(sensitize(s["propagation"]) for s in signals)
@@ -1087,7 +1252,21 @@ def test_generation_grpo_reward(prompts: list, completions: list, **kwargs) -> L
 
             known = [a for a in activations if math.isfinite(a)]
             out["activation"] = max(known) if known else (float("nan") if activations else 0.0)
-            out["detection"] = detection if answer_detects else 0.0
+            if staged_v4:
+                out["energy_descent"] = float(energy_descent_v4)
+                out["detection"] = 1.0 if (detected_any and answer_detects) else 0.0
+                out["energy_min_logonly"] = float(e_min_v4)
+                out["energy_final_logonly"] = float(energies_v4[-1]) if energies_v4 else ENERGY_INVALID
+                out["excitation_proximity_logonly"] = max(proximities_v4) if proximities_v4 else 0.0
+                out["unique_valid_calls_logonly"] = float(unique_valid_calls)
+                out[TURN_REWARDS_KEY] = {
+                    "tool_steps": tool_steps_v4,
+                    "final_claim": float(out["claim"]),
+                    "has_final_turn": bool(final_turn is not None),
+                    "energies": energies_v4,
+                }
+            else:
+                out["detection"] = detection if answer_detects else 0.0
             out["fidelity"] = fidelity
             out["format"] = sum(structure) / len(structure)
             out["format_compliance_logonly"] = out["format"]

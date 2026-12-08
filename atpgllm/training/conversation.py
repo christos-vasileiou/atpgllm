@@ -432,8 +432,15 @@ class ConversationExample:
             if tool_view == "full" or not table:
                 return table
             from atpgllm.training.tool_feedback import shown_snapshot
-
-            return shown_snapshot(table, fault, list(expected_output_dict), tool_view)
+            graph = None
+            if tool_view == "causal" and record.get("netlist"):
+                from atpgllm.llm.propagation_signals import signal_graph
+                from atpgllm.training.tools import _gates, simulation_model
+                try:
+                    graph = signal_graph(simulation_model(record["netlist"]), _gates())
+                except Exception:
+                    graph = None
+            return shown_snapshot(table, fault, list(expected_output_dict), tool_view, graph=graph)
 
         # Lazy replacement of the placeholders
         answer_content = answer_content.replace('input_vector', 'input_vector_json')

@@ -79,6 +79,7 @@ from atpgllm.training.revert_template import (
 from atpgllm.llm.reward_funcs import REWARD_LOGONLY_SUFFIX
 from atpgllm.training.gdpo import (
     compute_gdpo_advantages,
+    expand_turn_advantages_to_tokens,
     reward_output_to_tensors,
     select_objective_columns,
 )
@@ -598,7 +599,20 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         # A cleaner solution would be to override the full method, but that's
         # maintenance-heavy as TRL updates frequently.
         
-        return super()._generate_and_score_completions(inputs)
+        self._pending_turn_gdpo_local = None
+        output = super()._generate_and_score_completions(inputs)
+        pending = getattr(self, "_pending_turn_gdpo_local", None)
+        self._pending_turn_gdpo_local = None
+        if pending is not None and isinstance(output, dict) and "completion_mask" in output:
+            local_tool_advs, local_final_advs, local_turn_ids = pending
+            output["advantages"] = expand_turn_advantages_to_tokens(
+                local_tool_advs,
+                local_final_advs,
+                output["completion_mask"],
+                output.get("tool_mask"),
+                turn_ids=local_turn_ids,
+            )
+        return output
 
     def _patch_disable_adapter(self):
         """
@@ -1173,10 +1187,12 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         # Build kwargs dict from all non-standard input columns for custom reward fns
         keys = [key for key in inputs[0] if key not in ["prompt", "completion", "completion_ids"]]
         reward_kwargs = {key: [example[key] for example in inputs] for key in keys}
+        local_turn_ids = reward_kwargs.pop("turn_ids", None)
         reward_kwargs["trainer_state"] = self.state
 
         async_funcs_info = []
         gdpo_payload = None
+        local_turn_rewards = None
         
         for i, (reward_func, reward_processing_class, reward_func_name) in enumerate(
             zip(self.reward_funcs, self.reward_processing_classes, self.reward_func_names, strict=True)
@@ -1247,6 +1263,12 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                                 list(objective_keys),
                                 list(objective_weights),
                             )
+                            raw_turns = [
+                                row.get("_turn_rewards") if isinstance(row, dict) else None
+                                for row in output_reward_func
+                            ]
+                            if any(tr is not None for tr in raw_turns):
+                                local_turn_rewards = raw_turns
                         self._log_group_sampling_diagnostics(
                             scalars, comp_mat, comp_keys, reward_func_name
                         )
@@ -1316,6 +1338,12 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                             list(objective_keys),
                             list(objective_weights),
                         )
+                        raw_turns = [
+                            row.get("_turn_rewards") if isinstance(row, dict) else None
+                            for row in output_reward_func
+                        ]
+                        if any(tr is not None for tr in raw_turns):
+                            local_turn_rewards = raw_turns
                     self._log_group_sampling_diagnostics(
                         scalars, comp_mat, comp_keys, reward_func_name
                     )
@@ -1363,6 +1391,49 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             )
             rewards_per_func[:, reward_index] = gdpo_result.advantages
             self._log_gdpo_diagnostics(gdpo_result, objective_keys)
+            if local_turn_rewards is not None:
+                from accelerate.utils import gather_object as _gather_object
+                from atpgllm.training.gdpo import compute_turn_level_gdpo_advantages as _compute_turn_gdpo
+                global_turn_rewards = [
+                    item for rank_rows in _gather_object([local_turn_rewards]) for item in rank_rows
+                ]
+                turn_gdpo = _compute_turn_gdpo(
+                    gdpo_result,
+                    global_turn_rewards,
+                    num_generations,
+                    objective_keys,
+                )
+                local_n = len(prompts)
+                start = self.accelerator.process_index * local_n
+                end = start + local_n
+                self._pending_turn_gdpo_local = (
+                    turn_gdpo.tool_advantages[start:end],
+                    turn_gdpo.final_advantages[start:end],
+                    local_turn_ids,
+                )
+                all_turn_advs = [
+                    val
+                    for row_idx, row in enumerate(turn_gdpo.tool_advantages)
+                    if bool(turn_gdpo.valid_rows[row_idx].item())
+                    for val in row
+                ]
+                all_step_zs = [
+                    val
+                    for row_idx, row in enumerate(turn_gdpo.tool_step_zscores)
+                    if bool(turn_gdpo.valid_rows[row_idx].item())
+                    for val in row
+                ]
+                if all_turn_advs:
+                    t_tensor = torch.tensor(all_turn_advs, dtype=torch.float32)
+                    self._metrics[mode].setdefault("gdpo/turn_adv_mean", []).append(float(t_tensor.mean().item()))
+                    self._metrics[mode].setdefault("gdpo/turn_adv_std", []).append(
+                        float(t_tensor.std(unbiased=True).item()) if t_tensor.numel() > 1 else 0.0
+                    )
+                if all_step_zs:
+                    z_tensor = torch.tensor(all_step_zs, dtype=torch.float32)
+                    self._metrics[mode].setdefault("gdpo/tool_step_z_std", []).append(
+                        float(z_tensor.std(unbiased=True).item()) if z_tensor.numel() > 1 else 0.0
+                    )
         return rewards_per_func
 
     def _generate(self, prompts: list):
@@ -1441,7 +1512,11 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             )
             # The reward reads each trajectory's turns and executed calls from here
             # (per completion, so best-of-n selection keeps them aligned).
-            extra_fields = {**(extra_fields or {}), "tool_trace": self._tool_trace}
+            extra_fields = {
+                **(extra_fields or {}),
+                "tool_trace": self._tool_trace,
+                "turn_ids": self._turn_ids,
+            }
 
             # ── Step 4: Aggregate metrics across DDP ranks ──
             prompt_lengths = torch.tensor([len(ids) for ids in prompt_ids], device=device)
@@ -1573,8 +1648,11 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         """
         skip_special = decode_skip_special_tokens(self.processing_class)
         tool_mask = [[1] * len(ids) for ids in completion_ids]
+        turn_ids = [[0] * len(ids) for ids in completion_ids]
+        next_turn_id = [1] * len(completion_ids)
         trace = ToolTrace(self.processing_class.batch_decode(completion_ids, skip_special_tokens=skip_special))
         self._tool_trace = trace.traces
+        self._turn_ids = turn_ids
         tool_call_count = 0
         tool_failure_count = 0
         
@@ -1660,8 +1738,10 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                             current_mask_len = len(tool_mask[idx])
                             if len(ct) > current_mask_len:
                                 tool_mask[idx] += [0] * (len(ct) - current_mask_len)
+                                turn_ids[idx] += [-1] * (len(ct) - current_mask_len)
                             elif len(ct) < current_mask_len:
                                 tool_mask[idx] = tool_mask[idx][: len(ct)]
+                                turn_ids[idx] = turn_ids[idx][: len(ct)]
                             if logprobs is not None:
                                 current_logprobs_len = len(logprobs[idx])
                                 if len(ct) > current_logprobs_len:
@@ -1771,6 +1851,8 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                     post_tool_length = len(post_tool_ids[i])
 
                     tool_mask[idx] = tool_mask[idx] + [0] * tool_result_length + [1] * post_tool_length
+                    turn_ids[idx] = turn_ids[idx] + [-1] * tool_result_length + [next_turn_id[idx]] * post_tool_length
+                    next_turn_id[idx] += 1
                     completion_ids[idx] = new_completion
 
                     if logprobs is not None:
@@ -1837,6 +1919,13 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                     tool_mask[i] = tool_mask[i][:ids_len]
                 else:
                     tool_mask[i] = tool_mask[i] + [1] * (ids_len - len(tool_mask[i]))
+
+            if len(turn_ids[i]) != ids_len:
+                if len(turn_ids[i]) > ids_len:
+                    turn_ids[i] = turn_ids[i][:ids_len]
+                else:
+                    pad_turn = turn_ids[i][-1] if turn_ids[i] else 0
+                    turn_ids[i] = turn_ids[i] + [pad_turn] * (ids_len - len(turn_ids[i]))
 
             if logprobs is not None and len(logprobs[i]) != ids_len:
                 if len(logprobs[i]) > ids_len:
