@@ -1,0 +1,63 @@
+{
+ "_comment": "Inkling (thinkingmachines/TML-d24-varloop-research) 10-round STaR-RFT with FAULT_SIM_TOOL_VIEW=causal on dataset v5, starting from the 30-step causal SFT checkpoint (runs/sft_tml_d24_varloop_v5_causal_30step/checkpoint-30).",
+ "run_dir": "runs/rft_tml_d24_varloop_v5_causal",
+ "start_adapter": "/work/cxv200006/atpg_moe/libatpgllm_causal_v4/runs/sft_tml_d24_varloop_v5_causal_30step/checkpoint-30",
+ "dataset": "../data/freeset/dataset.freeset.asap7sc7p5t_28.rvt.tt.v5",
+ "gpus": [
+  0,
+  1
+ ],
+ "seed": 2036,
+ "rounds": 10,
+ "patience": 10,
+ "deadline_hours": 240,
+ "round_hours_estimate": 7,
+ "max_failures": 2,
+ "per_level": "easy=24,medium=36,hard=66,very_hard=78,random_never_detects=96",
+ "kind_shares": "combinational=0.5,sequential=0.5",
+ "exclude_problems": [
+  "/work/cxv200006/atpg_moe/libatpgllm_causal_v4/runs/sft_tml_d24_varloop_v5_causal_30step/data/sft_problems.parquet"
+ ],
+ "sample": {
+  "num_samples": 4,
+  "hint_modes": "none,path,partial",
+  "temperature": 1.0,
+  "max_tool_rounds": 8,
+  "max_prompt_length": 14336,
+  "max_model_len": 32768,
+  "max_generated_tokens": 18432,
+  "batch_problems": 32,
+  "max_hours": 3
+ },
+ "build": {
+  "max_per_problem": 2,
+  "min_examples": 20,
+  "retry": {
+   "per_level": 150,
+   "max_per_problem": 2,
+   "max_steps": 4,
+   "workers": 30,
+   "tool_workers": 16
+  }
+ },
+ "sft": {
+  "conf": "scripts/train/configs/sft_tml_d24_varloop_v5_causal_rft_juno.conf",
+  "gpus": 2,
+  "gradient_accumulation_steps": 16,
+  "epochs": 1,
+  "extra_fraction": 0.5,
+  "learning_rate": 2e-05,
+  "min_steps": 10,
+  "max_steps": 30,
+  "max_model_len": 26368,
+  "circuit_validation": false
+ },
+ "eval": {
+  "val_per_level": "easy=20,medium=20,hard=20,very_hard=20,random_never_detects=20",
+  "val_kind_shares": "combinational=0.5,sequential=0.5",
+  "max_tool_rounds": 8,
+  "references": {},
+  "fixed_manifest": "/work/cxv200006/atpg_moe/libatpgllm/runs/rft_tml_d24_varloop_v5_retry/eval/fixed_eval_manifest.json",
+  "reading": true
+ }
+}

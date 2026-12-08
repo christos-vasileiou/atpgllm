@@ -16,14 +16,16 @@ def runtime_provenance():
     keys, weights = active_reward_objectives()
     # The staged profile (propagation and controlling stages, answer-verified detection)
     # is its own contract; a v4 checkpoint cannot resume under it, nor the reverse.
-    staged = 'propagation' in keys
+    staged = 'propagation' in keys or 'energy_descent' in keys
     program = os.environ.get('TMAX_REWARD_PROFILE') == 'program'
     # staged_v2 adds the claim and reading objectives: again its own contract.
     staged_v2 = staged and 'claim' in keys
     # staged_v3 has the staged_v2 objectives with a cost for a missing verdict, so only its
-    # profile name tells it apart.
-    staged_v3 = staged_v2 and os.environ.get('TMAX_REWARD_PROFILE') == 'staged_v3'
+    # profile name tells it apart. staged_v4 replaces propagation/controlling with causal energy descent.
+    staged_v4 = 'energy_descent' in keys
+    staged_v3 = staged_v2 and not staged_v4 and os.environ.get('TMAX_REWARD_PROFILE') == 'staged_v3'
     contract = ('atpg-rewards-program' if program
+                else 'atpg-rewards-staged-v4' if staged_v4
                 else 'atpg-rewards-staged-v3' if staged_v3
                 else 'atpg-rewards-staged-v2' if staged_v2
                 else 'atpg-rewards-staged' if staged else 'atpg-rewards-v4')
@@ -31,7 +33,7 @@ def runtime_provenance():
               'reward_contract': contract,
               'objectives': list(keys), 'weights': list(weights),
               'profile': ('program' if program
-                          else ('staged_v3' if staged_v3 else 'staged_v2' if staged_v2 else 'staged') if staged
+                          else ('staged_v4' if staged_v4 else 'staged_v3' if staged_v3 else 'staged_v2' if staged_v2 else 'staged') if staged
                           else os.environ.get('TMAX_REWARD_PROFILE', 'po') if native else 'full')}
     if program:
         # The program task always simulates with program_sim (two TetraMAX views).

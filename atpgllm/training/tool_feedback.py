@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from atpgllm.training.conversation import FAULT_PATTERN, compact_signal_tokens
 
 
-TOOL_VIEWS = ("full", "po_fault")
+TOOL_VIEWS = ("full", "po_fault", "causal")
 
 
 def shown_snapshot(
@@ -37,26 +37,29 @@ def shown_snapshot(
     fault: str,
     output_nets: Sequence[str],
     view: str,
+    *,
+    graph: Any = None,
 ) -> str:
     """The part of the simulator's table the tool returns under ``view``."""
     if view == "full":
         return snapshot
-    if view != "po_fault":
+    if view not in ("po_fault", "causal"):
         raise ValueError(f"Unknown tool view {view!r}; expected one of {TOOL_VIEWS}")
     good, bad = _machines(snapshot)
-    _, net = parse_fault(fault)
+    stuck_at, net = parse_fault(fault)
     # A fixed order, whatever order the simulator listed its table in (the
     # stored v4 snapshots and live TetraMAX frames differ): the fault site
     # unless it is an output, then the outputs in the order given (declared).
     order = ([] if net in output_nets else [net]) + list(output_nets)
     names = [name for name in order if name in good]
-    return json.dumps(
-        {
-            "Good Machine": {name: good[name] for name in names},
-            "Bad Machine": {name: bad.get(name) for name in names},
-        },
-        separators=(",", ":"),
-    )
+    payload: Dict[str, Any] = {
+        "Good Machine": {name: good[name] for name in names},
+        "Bad Machine": {name: bad.get(name) for name in names},
+    }
+    if view == "causal":
+        from atpgllm.llm.propagation_signals import causal_snapshot
+        payload["Causal"] = causal_snapshot(graph, good, bad, net, stuck_at, output_nets)
+    return json.dumps(payload, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -158,11 +161,19 @@ def reading_pairs(text: str) -> Optional[List[Tuple[str, str, str]]]:
     return pairs
 
 
-def reading_correct(text: str, good: Mapping[str, Any], bad: Mapping[str, Any],
-                    detected: bool) -> Optional[bool]:
+def reading_correct(
+    text: str,
+    good: Mapping[str, Any],
+    bad: Mapping[str, Any],
+    detected: bool,
+    *,
+    require_pairs: bool = False,
+    output_nets: Optional[Sequence[str]] = None,
+) -> Optional[bool]:
     """Whether a reading matches the answer it reads: its verdict and every pair it lists.
 
-    None when the turn gives no verdict.
+    None when the turn gives no verdict. When ``require_pairs`` is True, omitting
+    or partially listing the ``Primary outputs, Good/Bad:`` block fails the check.
     """
     verdict = reading_verdict(text)
     if verdict is None:
@@ -173,10 +184,105 @@ def reading_correct(text: str, good: Mapping[str, Any], bad: Mapping[str, Any],
     def shown(value: Any) -> str:
         return _bit(value) or "x"
 
-    for net, g, b in reading_pairs(text) or []:
+    head = _reading_head(text)
+    pairs = reading_pairs(text)
+    if "primary outputs, good/bad:" in head.lower() and not pairs:
+        return False
+    if require_pairs:
+        if not pairs:
+            return False
+        if output_nets:
+            expected_pos = {po for po in output_nets if po in good}
+            listed_pos = {net for net, _, _ in pairs}
+            if not expected_pos <= listed_pos:
+                return False
+
+    for net, g, b in pairs or []:
         if net not in good or shown(good.get(net)) != g or shown(bad.get(net)) != b:
             return False
     return True
+
+
+def causal_reading_sentence(snapshot: str | Mapping[str, Any] | None) -> str:
+    """Summarize the ``Causal`` block of a ``FAULT_SIM_TOOL_VIEW=causal`` snapshot.
+
+    Returns an empty string when ``snapshot`` carries no ``Causal`` dict so
+    ``full`` and ``po_fault`` views stay unchanged.
+    """
+    if snapshot is None:
+        return ""
+    try:
+        data = json.loads(snapshot) if isinstance(snapshot, str) else snapshot
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return ""
+    if not isinstance(data, Mapping):
+        return ""
+    causal = data.get("Causal")
+    if not isinstance(causal, Mapping):
+        return ""
+    status = str(causal.get("status") or "").strip().lower()
+    if status == "detected":
+        diff_pos = list(causal.get("diff_pos") or [])
+        if diff_pos:
+            return f"Causal status is detected at diff_pos {', '.join(map(str, diff_pos))}."
+        return "Causal status is detected."
+    if status == "unactivated":
+        fault_info = causal.get("fault") or {}
+        fnet = fault_info.get("net", "fault_net")
+        fgood = fault_info.get("good", "x")
+        fneed = fault_info.get("need", "?")
+        parts = [f"Causal status is unactivated: fault {fnet} is {fgood} (need {fneed})."]
+        driver = causal.get("driver")
+        if isinstance(driver, Mapping):
+            dout = driver.get("out", fnet)
+            dneed = driver.get("need", fneed)
+            dinputs = driver.get("inputs") or {}
+            in_txt = ", ".join(f"{k}={v}" for k, v in dinputs.items())
+            min_flips = driver.get("min_flips")
+            cands = driver.get("fix_candidates") or []
+            cand_txt = ""
+            if cands:
+                formatted = [
+                    "{" + ", ".join(f"{k}: {v}" for k, v in cand.items()) + "}"
+                    for cand in cands[:2]
+                    if isinstance(cand, Mapping)
+                ]
+                if formatted:
+                    cand_txt = f" fix_candidates: {' or '.join(formatted)}."
+            flips_txt = f" (min_flips={min_flips})" if min_flips is not None else ""
+            parts.append(
+                f"Driver {dout} needs {dneed} with inputs {in_txt}{flips_txt}.{cand_txt}"
+            )
+        else:
+            cands = causal.get("fix_candidates") or []
+            if cands and isinstance(cands[0], Mapping):
+                fix_txt = ", ".join(f"{k}={v}" for k, v in cands[0].items())
+                parts.append(f"Drive primary input {fix_txt} directly.")
+        return " ".join(parts)
+    if status == "blocked":
+        frontier = causal.get("d_frontier") or []
+        if not frontier:
+            return "Causal status is blocked before reaching a primary output."
+        gate = frontier[0]
+        gout = gate.get("out", "?")
+        dist = gate.get("dist_to_po", "?")
+        d_in = ", ".join(f"{k}={v}" for k, v in (gate.get("d_inputs") or {}).items())
+        sides = gate.get("blocking_sides") or {}
+        if sides:
+            side_txt = ", ".join(
+                f"{net} is {spec.get('cur', 'x')} (need {spec.get('need', '?')})"
+                for net, spec in sides.items()
+                if isinstance(spec, Mapping)
+            )
+            return (
+                f"Causal status is blocked at D-frontier gate {gout} (dist_to_po={dist}, "
+                f"d_inputs {d_in}): blocking_sides {side_txt}."
+            )
+        return (
+            f"Causal status is blocked at D-frontier gate {gout} (dist_to_po={dist}, "
+            f"d_inputs {d_in})."
+        )
+    return ""
 
 
 def with_outputs(sentence: str, snapshot: str | Mapping[str, Any] | None,

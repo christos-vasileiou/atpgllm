@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from atpgllm.training.tool_feedback import (
     SimulationReading,
     blocked_detail,
+    causal_reading_sentence,
     detected_sentence,
     read_snapshot,
     repair_sentence,
@@ -161,10 +162,14 @@ def retry_think(reading: SimulationReading, blockers, changes, next_snapshot: st
     """Reasoning for the call after an undetected answer.
 
     ``snapshot`` is the undetected answer itself: with ``SFT_READ_OUTPUTS`` the
-    reading lists its output pairs before the verdict.
+    reading lists its output pairs before the verdict. When ``snapshot`` includes
+    a ``Causal`` block, the reading also summarizes its causal bottleneck fields.
     """
     parts = [with_outputs(undetected_sentence(reading), snapshot, output_nets)]
-    if reading.activated and blockers:
+    causal_line = causal_reading_sentence(snapshot)
+    if causal_line:
+        parts.append(causal_line)
+    elif reading.activated and blockers:
         parts.append(blocked_detail(blockers))
     unblocked = (unblocked_sides(blockers, next_snapshot, [net for net, _ in changes])
                  if reading.activated else [])
@@ -175,9 +180,13 @@ def retry_think(reading: SimulationReading, blockers, changes, next_snapshot: st
 def final_message(reading: SimulationReading, vector: Dict[str, Any], snapshot: str,
                   output_nets: Sequence[str], fault: str) -> Dict[str, Any]:
     good = json.loads(snapshot)["Good Machine"]
+    causal_line = causal_reading_sentence(snapshot)
+    lead = with_outputs(detected_sentence(reading), snapshot, output_nets)
+    if causal_line:
+        lead = lead + " " + causal_line
     return {
         "role": "assistant",
-        "content": ("<think>\n" + with_outputs(detected_sentence(reading), snapshot, output_nets)
+        "content": ("<think>\n" + lead
                     + "\n</think>\n\n" + answer_text(vector, good, output_nets, fault)),
     }
 
@@ -234,7 +243,11 @@ def honest_stop_text(reading: SimulationReading, snapshot: str, output_nets: Seq
                      fault: str, calls: int) -> str:
     """The final turn after the last allowed call missed: its reading, then NOT_DETECTED."""
     from atpgllm.training.prompt_protocol import NOT_DETECTED_FIELD
-    think = (with_outputs(undetected_sentence(reading), snapshot, output_nets)
+    causal_line = causal_reading_sentence(snapshot)
+    lead = with_outputs(undetected_sentence(reading), snapshot, output_nets)
+    if causal_line:
+        lead = lead + " " + causal_line
+    think = (lead
              + f" None of the {calls} calls detected {fault}, and no call is left, so I report it"
              " as not detected instead of claiming a detection the simulator did not show.")
     return "<think>\n" + think + "\n</think>\n\n" + f'{NOT_DETECTED_FIELD}: "{fault}"\n'
@@ -299,6 +312,9 @@ def ground_example(example: Dict[str, Any], fault: str,
     if not reading.detected:
         return None
     lead = with_outputs(detected_sentence(reading), tools[-1]["content"], output_nets)
+    causal_line = causal_reading_sentence(tools[-1]["content"])
+    if causal_line:
+        lead = lead + " " + causal_line
     for message in messages:
         if message["role"] != "assistant":
             continue

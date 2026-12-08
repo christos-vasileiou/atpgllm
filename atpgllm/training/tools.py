@@ -92,7 +92,7 @@ def tool_view() -> str:
     return os.environ.get('FAULT_SIM_TOOL_VIEW', 'full')
 
 
-def observation(snapshot, fault, view=None, outputs=None) -> str:
+def observation(snapshot, fault, view=None, outputs=None, *, model=None) -> str:
     """The model's view of a simulator table (fast or TetraMAX frame).
     ``outputs``: the primary outputs in declared order (default: as the table
     lists them)."""
@@ -100,7 +100,12 @@ def observation(snapshot, fault, view=None, outputs=None) -> str:
     table = snapshot[['Good Machine', 'Bad Machine']].to_json()
     if outputs is None:
         outputs = list(snapshot.index[snapshot['POs'].astype(bool)]) if 'POs' in snapshot else []
-    return shown_snapshot(table, fault, list(outputs), view or tool_view())
+    effective_view = view or tool_view()
+    graph = None
+    if effective_view == 'causal' and model is not None:
+        from atpgllm.llm.propagation_signals import signal_graph
+        graph = signal_graph(model, _gates())
+    return shown_snapshot(table, fault, list(outputs), effective_view, graph=graph)
 
 
 _SIM_MODEL_CACHE: "OrderedDict[tuple[str, str], object]" = OrderedDict()
@@ -183,7 +188,7 @@ async def fault_simulation_tool_handler(input_vector, output_vector, fault, doc_
             # The simulator rejected the request (malformed vector, unknown net):
             # a model error, labelled like every other rejected call.
             return f"Tool execution failed: {snapshot.loc[0, 'error']}"
-        return observation(snapshot, fault, view, outputs=model.output_nets)
+        return observation(snapshot, fault, view, outputs=model.output_nets, model=model)
     task = asyncio.create_task(asyncio.to_thread(execute))
     try:
         return await asyncio.shield(task)

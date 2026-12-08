@@ -576,13 +576,14 @@ def mix_in_examples(dataset, examples: list[dict], fraction: float, seed: int = 
     stream from the same seed.
     """
     import random
-    if not 0 < fraction < 1:
-        raise ValueError("fraction must be between 0 and 1")
+    if not 0 < fraction <= 1:
+        raise ValueError("fraction must be in (0, 1]")
 
     def generate():
-        rng, order, base = random.Random(seed), [], iter(dataset)
+        rng, order = random.Random(seed), []
+        base = None if fraction >= 1.0 else iter(dataset)
         while True:
-            if rng.random() < fraction:
+            if fraction >= 1.0 or rng.random() < fraction:
                 if not order:
                     order = list(range(len(examples)))
                     rng.shuffle(order)
