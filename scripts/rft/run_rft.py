@@ -453,8 +453,11 @@ def build_retry(r, n, retry):
         shutil.copyfile(out / "sft.jsonl", single)
     target = out / "retry"
     stops_per_level = int(retry.get("stops_per_level", 0))
+    # Count tokens with the round's own base model, as build_sft does (the builder's default is Granite).
+    base_model = read_json(out / "run.json")["base_model"]
     run(["bash", "scripts/rft/with_tetramax.sh", PYTHON, "scripts/retry/build_retry_sft.py",
          "--slots", str(out / "slots*.jsonl"), "--kept", str(single), "--out", str(target),
+         "--tokenizer", base_model,
          "--per_level", retry.get("per_level", 600), "--max_per_problem", retry.get("max_per_problem", 2),
          "--max_steps", retry.get("max_steps", 4), "--max_model_len", r.plan["sft"]["max_model_len"],
          "--max_calls", r.plan["sample"].get("max_tool_rounds", 8),

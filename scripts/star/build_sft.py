@@ -51,6 +51,7 @@ def main():
 
     from atpgllm.training.rationalization import choose_for_training, keep, sft_example
     from atpgllm.training.tools import TOOLS
+    from atpgllm.training.chat_length import chat_token_count
 
     run = Path(args.run)
     stats = defaultdict(lambda: defaultdict(float))
@@ -114,7 +115,7 @@ def main():
                                         require_path_mention=args.require_path_mention,
                                         hinted_only_if_unsolved=not args.hinted_even_if_solved):
             example = sft_example(slot, slot["prompt_messages"], TOOLS)
-            length = len(tokenizer.apply_chat_template(example["messages"], tools=TOOLS, tokenize=True))
+            length = chat_token_count(tokenizer, example["messages"], tools=TOOLS)
             kind = kind_of.get(tuple(problem), "combinational")
             if length > args.max_model_len:
                 too_long += 1

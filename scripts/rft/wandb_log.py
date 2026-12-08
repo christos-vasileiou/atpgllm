@@ -175,13 +175,22 @@ def clip(text, limit):
     return text if len(text) <= limit else text[:limit] + f"\n... [{len(text) - limit} more characters]"
 
 
+def _message_body(message, *, html_sep="\n"):
+    parts = []
+    if message.get("reasoning_content"):
+        parts.append(f"[thinking]{html_sep}{message['reasoning_content']}")
+    if message.get("content"):
+        parts.append(str(message["content"]))
+    return f"{html_sep}{html_sep}".join(parts)
+
+
 def transcript(slot):
     """The generated part of the trajectory as plain text (the prompt is the dataset's)."""
     parts = []
     if slot.get("hint"):
         parts.append(f"[hint appended to the prompt, removed before SFT]\n{slot['hint']}")
     for m in (slot.get("messages") or [])[len(slot.get("prompt_messages") or []):]:
-        body = str(m.get("content") or "")
+        body = _message_body(m)
         if m.get("tool_calls"):
             body += "\n[tool call] " + json.dumps([c["function"] for c in m["tool_calls"]])
         parts.append(f"[{m['role']}]\n{clip(body, 3000 if m['role'] == 'tool' else 12000)}")
@@ -207,7 +216,7 @@ def render(slot, outcome, reason):
                      f"<pre style='white-space:pre-wrap'>{esc(slot['hint'])}</pre>")
     messages = slot.get("messages") or []
     for m in messages[len(slot.get("prompt_messages") or []):]:
-        body = str(m.get("content") or "")
+        body = _message_body(m)
         if m.get("tool_calls"):
             body += "\n\n[tool call]\n" + json.dumps([c["function"] for c in m["tool_calls"]], indent=1)
         limit = 3000 if m["role"] == "tool" else 12000

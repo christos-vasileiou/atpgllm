@@ -419,6 +419,7 @@ def confirm_and_assemble(chosen, rows, out, tool_workers, tokenizer, max_model_l
     """Confirm each path with the tool, assemble its example; one line per path in confirm.jsonl."""
     from atpgllm.training.retry_trajectories import retry_example_from_context, sft_first_call
     from atpgllm.training.tools import TOOLS
+    from atpgllm.training.chat_length import chat_token_count
     if confirm and os.environ.get("FAULT_SIM_BACKEND") != "tetramax":
         raise SystemExit("confirm needs FAULT_SIM_BACKEND=tetramax (run under scripts/rft/with_tetramax.sh)")
     by_key = {_key(s["problem"], s["_round"], s.get("seed"), s.get("completion_slot")): s for s in chosen}
@@ -449,7 +450,7 @@ def confirm_and_assemble(chosen, rows, out, tool_workers, tokenizer, max_model_l
         context = [(sft_first_call(message), snapshot) for message, snapshot in result["context"]]
         example = retry_example_from_context(prompt, context, result["steps"], slot["fault"],
                                              result["doc_id"], result["outputs"], TOOLS)
-        length = len(tokenizer.apply_chat_template(example["messages"], tools=TOOLS, tokenize=True))
+        length = chat_token_count(tokenizer, example["messages"], tools=TOOLS)
         if length > max_model_len:
             entry["status"] = "too_long"
             return entry
@@ -585,6 +586,7 @@ def build_stops(chosen, out, tool_workers, tokenizer, max_model_len, confirm):
     """Confirm and assemble the honest stop examples into ``stops.jsonl``."""
     from atpgllm.training.retry_trajectories import honest_stop_example, sft_first_call
     from atpgllm.training.tools import TOOLS
+    from atpgllm.training.chat_length import chat_token_count
     if chosen and confirm and os.environ.get("FAULT_SIM_BACKEND") != "tetramax":
         raise SystemExit("confirm needs FAULT_SIM_BACKEND=tetramax (run under scripts/rft/with_tetramax.sh)")
 
@@ -604,7 +606,7 @@ def build_stops(chosen, out, tool_workers, tokenizer, max_model_len, confirm):
             prompt = [m for m in slot["prompt_messages"] if m["role"] in ("system", "user")]
             context = [(sft_first_call(message), snapshot) for message, snapshot in result["context"]]
             example = honest_stop_example(prompt, context, slot["fault"], result["outputs"], TOOLS)
-            length = len(tokenizer.apply_chat_template(example["messages"], tools=TOOLS, tokenize=True))
+            length = chat_token_count(tokenizer, example["messages"], tools=TOOLS)
             if length > max_model_len:
                 stats["too_long"] += 1
                 continue
@@ -639,6 +641,7 @@ def output_names(outputs):
 def ground_kept(path, out, tokenizer, max_model_len):
     from atpgllm.training.retry_trajectories import ground_example
     from atpgllm.training.tools import TOOLS
+    from atpgllm.training.chat_length import chat_token_count
     kept, stats = [], Counter()
     for line in open(path):
         example = json.loads(line)
@@ -656,7 +659,7 @@ def ground_kept(path, out, tokenizer, max_model_len):
             stats["last_call_does_not_detect"] += 1
             continue
         grounded.pop("star", None)
-        length = len(tokenizer.apply_chat_template(grounded["messages"], tools=TOOLS, tokenize=True))
+        length = chat_token_count(tokenizer, grounded["messages"], tools=TOOLS)
         if length > max_model_len:
             stats["too_long"] += 1
             continue
