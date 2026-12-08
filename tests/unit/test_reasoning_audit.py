@@ -151,3 +151,15 @@ def test_reading_a_negative_result_names_what_went_wrong():
     text = read_result(blocked, FAULT, NETLIST)
     assert "U2" in text and "c = 1" in text and "No output differs" in text
 
+
+def test_audit_slot_reads_inkling_reasoning_content():
+    from atpgllm.training.reasoning_audit import audit_slot
+    ref = {"netlist": NETLIST, "fault": FAULT}
+    s = slot({"y": 1})
+    s["messages"][0]["reasoning_content"] = s["messages"][0]["content"]
+    s["messages"][0]["content"] = ""
+    result = audit_slot(s, ref)
+    assert result["reasoning_chars"] > 0
+    assert result["site_target_correct"] == 1.0
+    assert result["site_target_realized"] == 1.0
+

@@ -41,6 +41,7 @@ def sft_steps(dataset, tokenizer, steps, step_rows, max_prompt_length, max_model
     from atpgllm.training.kinds import row_kind
     from atpgllm.training.sft_validation import load_circuit_train
     from atpgllm.training.tools import TOOLS
+    from atpgllm.training.chat_length import chat_token_count
     kept, dropped, out, current = 0, Counter(), [], Counter()
     for row in load_circuit_train(dataset):
         if not _gate_filter_passes(row):
@@ -48,11 +49,11 @@ def sft_steps(dataset, tokenizer, steps, step_rows, max_prompt_length, max_model
             continue
         messages = ConversationExample.from_record(dict(row), use_tools=True).messages
         prompt = [m for m in messages if m["role"] in ("system", "user")]
-        n_prompt = len(tokenizer.apply_chat_template(prompt, tools=TOOLS, tokenize=True, add_generation_prompt=True))
+        n_prompt = chat_token_count(tokenizer, prompt, tools=TOOLS, add_generation_prompt=True)
         if n_prompt >= max_prompt_length:
             dropped[(row_kind(row), "prompt")] += 1
             continue
-        if len(tokenizer.apply_chat_template(messages, tools=TOOLS, tokenize=True)) > max_model_len:
+        if chat_token_count(tokenizer, messages, tools=TOOLS) > max_model_len:
             dropped[(row_kind(row), "too_long")] += 1
             continue
         current[row_kind(row)] += 1

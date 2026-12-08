@@ -109,3 +109,44 @@ def test_reading_claims_and_fault_ids():
     assert fault_of("netlist123|sa0 n1") == "sa0 n1"
     assert fault_of("abc", {"abc": "sa1 q"}) == "sa1 q"
     assert fault_of("abc") is None
+
+
+def test_inkling_reasoning_content_and_false_claim_parsing():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "rft"))
+    from gate_report import reading_claims, slot_facts
+    import wandb_log
+
+    messages = [
+        {"role": "tool", "content": '{"Good Machine":{"y":0},"Bad Machine":{"y":0}}'},
+        {"role": "assistant", "content": "",
+         "reasoning_content": "Primary outputs, Good/Bad: y 0/0. The Good and Bad Machine "
+                              "agree on every primary output, so this pattern does not detect sa0 n1."},
+        {"role": "tool", "content": '{"Good Machine":{"y":1},"Bad Machine":{"y":0}}'},
+        {"role": "assistant", "content": "To sum up, the vectors are:\nDETECTED_FAULTS: \"sa0 n1\"",
+         "reasoning_content": "Primary outputs, Good/Bad: y 1/0. The Good and Bad Machine differ at 1 primary output: y."},
+    ]
+    assert reading_claims(messages) == ["miss", "detected"]
+
+    slot = {
+        "example_id": "net|sa0 n1",
+        "level": "easy",
+        "difficulty": "easy",
+        "hint_mode": "none",
+        "fault": "sa0 n1",
+        "status": "FINAL",
+        "facts": {"detected": False, "tool_calls": 1},
+        "reward_components": {"detection": 0.0},
+        "observations": [{"arguments": {"output_vector": {"y": 0}},
+                          "vector": {"a": 0},
+                          "result": '{"Good Machine":{"y":0},"Bad Machine":{"y":0}}'}],
+        "prompt_messages": [],
+        "messages": messages[:2],
+        "final_answer": 'To sum up, the vectors are:\nINPUT_VECTOR: "a: 0"\nEXPECTED_OUTPUT: "y: 0"\nDETECTED_FAULTS: "sa0 n1" by propagating the fault forward.',
+    }
+    facts = slot_facts(slot, "sa0 n1")
+    assert facts["claims"] is True
+    assert facts["readings"] == [("miss", "miss")]
+    assert "agree on every primary output" in wandb_log.transcript(slot)
+    assert "agree on every primary output" in wandb_log.render(slot, "dropped", "missed")

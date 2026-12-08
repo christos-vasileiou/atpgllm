@@ -230,7 +230,7 @@ def audit_slot(slot: dict, ref: dict) -> dict:
         return {}
     good = table.get("Good Machine") if isinstance(table, dict) else None
     bad = table.get("Bad Machine") if isinstance(table, dict) else None
-    text = turn.get("content") or ""
+    text = "\n".join(p for p in (turn.get("reasoning_content"), turn.get("content")) if p)
     out = audit_text(text, netlist, fault, good, bad)
 
     site, stuck = fault.split(" ", 1)[1], fault[2]

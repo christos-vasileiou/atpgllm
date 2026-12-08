@@ -130,6 +130,7 @@ def main():
     from rationalize import read_selected
     from atpgllm.training.dataset_utils import _gate_filter_passes
     from atpgllm.training.eval_report import Simulator
+    from atpgllm.training.chat_length import chat_token_count
     from atpgllm.training.tools import TOOLS
 
     tokenizer = AutoTokenizer.from_pretrained("ibm-granite/granite-4.2-8b", trust_remote_code=True)
@@ -140,7 +141,7 @@ def main():
     written = Counter()
 
     def fits(messages):
-        length = len(tokenizer.apply_chat_template(messages, tools=TOOLS, tokenize=True))
+        length = chat_token_count(tokenizer, messages, tools=TOOLS)
         return length <= args.max_model_len, length
 
     with open(out, "w") as sink:

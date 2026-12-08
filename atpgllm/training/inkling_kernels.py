@@ -894,6 +894,11 @@ def convert_inkling_lora_for_vllm(src_dir: Path | str, dst_dir: Optional[Path | 
     if isinstance(targets, list):
         cfg["target_modules"] = [_INKLING_TARGET_MAP.get(t, t) for t in targets]
 
-    save_file(renamed, str(dst / "adapter_model.safetensors"))
-    (dst / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    pid = os.getpid()
+    tmp_weights = dst / f".adapter_model.{pid}.safetensors.tmp"
+    save_file(renamed, str(tmp_weights))
+    os.replace(tmp_weights, dst / "adapter_model.safetensors")
+    tmp_cfg = dst / f".adapter_config.{pid}.json.tmp"
+    tmp_cfg.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_cfg, dst / "adapter_config.json")
     return dst

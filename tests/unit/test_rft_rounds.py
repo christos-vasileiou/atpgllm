@@ -273,3 +273,26 @@ def test_merge_export_still_exports_other_adapters(run_rft, monkeypatch, tmp_pat
     adapter = _adapter(tmp_path, "granite", ["GraniteForCausalLM"])
     assert run_rft.merge_export(r, adapter, "round_0_export") == str(tmp_path / "granite_merged_bf16")
     assert len(calls) == 1
+
+
+def test_round_retry_build_counts_tokens_with_the_round_base_model(run_rft, monkeypatch, tmp_path):
+    """build_retry_sft defaults to the Granite tokenizer, so the round must name its own base model,
+    the one build_sft reads from run.json, or Inkling rows are length-checked with the wrong tokens."""
+    calls = []
+
+    def fake_run(cmd, logfile, env=None):
+        calls.append([str(c) for c in cmd])
+        target = tmp_path / "round_1" / "gen" / "retry"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "report.json").write_text(json.dumps({"retry_examples": 0}))
+
+    monkeypatch.setattr(run_rft, "run", fake_run)
+    gen = tmp_path / "round_1" / "gen"
+    gen.mkdir(parents=True)
+    (gen / "sft.jsonl").write_text("")
+    (gen / "run.json").write_text(json.dumps({"base_model": "thinkingmachines/TML-d24-varloop-research"}))
+    plan = {"sft": {"max_model_len": 32768}, "sample": {"max_tool_rounds": 8}}
+    r = type("R", (), {"plan": plan, "path": lambda self, *p: tmp_path.joinpath(*p)})()
+    run_rft.build_retry(r, 1, {"per_level": 150})
+    cmd = calls[0]
+    assert cmd[cmd.index("--tokenizer") + 1] == "thinkingmachines/TML-d24-varloop-research"

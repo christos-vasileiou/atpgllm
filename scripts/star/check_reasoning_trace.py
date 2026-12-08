@@ -46,6 +46,7 @@ def main():
     from atpgllm.training.reasoning_audit import audit_text
     from atpgllm.training.reasoning_trace import render_trace
     from atpgllm.training.tools import TOOLS
+    from atpgllm.training.chat_length import chat_token_count
 
     rng = random.Random(args.seed)
     tokenizer = AutoTokenizer.from_pretrained("ibm-granite/granite-4.2-8b", trust_remote_code=True)
@@ -82,7 +83,7 @@ def main():
         old_think = next((m.get("content") or "" for m in convo.messages if m["role"] == "assistant"), "")
         old_tokens = len(tokenizer(old_think, add_special_tokens=False)["input_ids"])
         costs.append(tokens - old_tokens)
-        full = len(tokenizer.apply_chat_template(convo.messages, tools=TOOLS, tokenize=True))
+        full = chat_token_count(tokenizer, convo.messages, tools=TOOLS)
         old_lengths.append(full)
         new_lengths.append(full + tokens - old_tokens)
     known = lambda values: [v for v in values if v is not None]

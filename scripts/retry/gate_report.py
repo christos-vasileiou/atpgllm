@@ -45,6 +45,16 @@ sys.path.insert(0, str(REPO))
 from atpgllm.training.tool_feedback import READ_DETECTED_RE as CLAIM_RE  # noqa: E402
 from atpgllm.training.tool_feedback import READ_MISS_RE as MISS_RE  # noqa: E402
 
+_DETECTED_FAULTS_RE = re.compile(r'DETECTED_FAULTS:\s*"([^"]*)"')
+
+
+def _assistant_text(message):
+    """Combine split ``reasoning_content`` (Inkling) and ``content`` into one turn string."""
+    if not message:
+        return ""
+    parts = [p for p in (message.get("reasoning_content"), message.get("content")) if p]
+    return "\n".join(parts)
+
 
 def reading_claims(messages):
     """What the turn after each tool answer says: 'detected', 'miss' or None, in call order."""
@@ -53,7 +63,7 @@ def reading_claims(messages):
         if message.get("role") != "tool":
             continue
         following = next((m for m in messages[i + 1:] if m.get("role") == "assistant"), None)
-        text = (following or {}).get("content") or ""
+        text = _assistant_text(following)
         head = text.split("To sum up", 1)[0]
         claims.append("miss" if MISS_RE.search(head) else "detected" if CLAIM_RE.search(head) else None)
     return claims
@@ -109,7 +119,9 @@ def slot_facts(slot, fault):
         "duplicates": sum(v in vectors[:i] for i, v in enumerate(vectors) if i > 0),
         "later_calls": max(len(observations) - 1, 0),
         "first_hit": first_hit,
-        "claims": bool(CLAIM_RE.search(final)),
+        "claims": bool(
+            (match := _DETECTED_FAULTS_RE.search(final)) and fault in match.group(1)
+        ) or bool(CLAIM_RE.search(final)),
         "final": slot.get("status") == "FINAL",
     }
 

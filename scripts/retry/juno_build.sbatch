@@ -19,7 +19,9 @@ cd "$REPO" || exit 1
 unset BUFFER_SIZE DATASET DATASET_HF_REPO_NAME GRADIENT_ACCUMULATION_STEPS MAX_STEPS METHOD MODEL OUTPUT_DIR \
     PER_DEVICE_TRAIN_BATCH_SIZE REPORT_TO RESUME_FROM RESUME_TRAINING_STATE TRAIN_DATASET USE_DDP \
     USE_DUAL_ADAPTER USE_UNSLOTH USE_VLLM VLLM_MODE SFT_EXTRA_MESSAGES SFT_EXTRA_FRACTION SFT_LEARNING_RATE
-source /work/cxv200006/myenv/bin/activate
+# PYTHON_VENV picks the environment (Inkling: /work/cxv200006/myenv-inkling, with
+# --tokenizer set to the Inkling checkpoint so lengths count Inkling tokens).
+source "${PYTHON_VENV:-/work/cxv200006/myenv}/bin/activate"
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 export DATA_PREPROCESSING_ROOT="$(cd "$REPO/../data_preprocessing" && pwd)"
 export HF_HOME=/work/cxv200006/.cache/huggingface
