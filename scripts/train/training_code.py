@@ -1065,6 +1065,14 @@ def train_with_grpo(
 
     # Synchronize model config with tokenizer special tokens
     model = smart_sync_model_config(model, tokenizer)
+
+    # Inkling2Loop ships only eager attention, which builds (B, heads, L, L) score,
+    # bias and fp32 softmax tensors per layer and runs out of memory at ~20k tokens
+    # in the log-prob forward. Patch every load branch the same way SFT does; the
+    # call is idempotent and a no-op for other model families.
+    from atpgllm.training.inkling_kernels import patch_inkling_flex_attention
+    patch_inkling_flex_attention(model)
+
     if moe:
         # lora_config is the object passed on as policy_lora_config or peft_config.
         _apply_moe_lora_targets(model, lora_config, lora_target_modules is not None)

@@ -70,7 +70,9 @@ case "$ROLE" in
     VLLM_EXTRA_ARGS=()
     if [ "${VLLM_SYNC_MODE:-full}" = "lora" ]; then
         export VLLM_ALLOW_RUNTIME_LORA_UPDATING=True
-        VLLM_EXTRA_ARGS+=(--enable-lora --max-lora-rank "${VLLM_MAX_LORA_RANK:-64}")
+        # vLLM rejects VLLM_ALLOW_RUNTIME_LORA_UPDATING when api_server_count > 1,
+        # which defaults to data_parallel_size when DP > 1. Pin one API server.
+        VLLM_EXTRA_ARGS+=(--enable-lora --max-lora-rank "${VLLM_MAX_LORA_RANK:-64}" --api-server-count 1)
     fi
     exec trl vllm-serve \
         --model "$MN_MODEL" \
