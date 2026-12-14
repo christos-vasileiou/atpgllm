@@ -210,7 +210,34 @@ def optimizer_for(model, args):
     for group in groups:
         for parameter in group["params"]:
             parameter.requires_grad = True
+    if getattr(args, "optimizer", "adamw") == "muon":
+        return _muon_optimizer_for(model, args)
     return torch.optim.AdamW(groups, weight_decay=0.0)
+
+
+def _muon_optimizer_for(model, args):
+    """MuonWithAuxAdam over the modules and rates of the AdamW groups above.
+
+    ``optimizer_for`` has already set ``requires_grad``; module specs keep
+    parameter names so the Muon/AdamW split can tell matrices from heads.
+    """
+    from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
+
+    specs = []
+    if model.fusion != "anchored":
+        specs.append({"module": model.graph_to_llm, "lr": args.lr})
+    if model.fusion != "prefix":
+        specs.append({"module": model.port_anchor.proj, "lr": args.lr})
+        specs.append({"params": [model.port_anchor.alpha], "lr": args.gate_lr, "force_adamw": True})
+    if args.train == "graph":
+        specs.append({"module": model.q_former, "lr": args.graph_lr})
+        specs.append({"module": model.graph_encoder, "lr": args.graph_lr / 2})
+    opt = build_muon_optimizer(
+        specs, lr=args.lr, muon_lr=getattr(args, "muon_lr", None),
+        weight_decay=0.0, momentum=getattr(args, "muon_momentum", 0.95),
+    )
+    print(f"[Muon] {summarize_muon_optimizer(opt)}", flush=True)
+    return opt
 
 
 def batch_loss(model, examples, tokenizer, device):
@@ -332,6 +359,10 @@ def main(argv=None, model_factory=build_model) -> None:
     parser.add_argument("--eval-every", type=int, default=500)
     parser.add_argument("--max-len", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    parser.add_argument("--muon-lr", type=float, default=None,
+                        help="Muon LR for hidden 2D matrices (default: each group's AdamW LR).")
+    parser.add_argument("--muon-momentum", type=float, default=0.95)
     args = parser.parse_args(argv)
     if args.init == "random" and args.train != "graph":
         parser.error("--init random needs --train graph")

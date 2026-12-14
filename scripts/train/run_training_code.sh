@@ -309,6 +309,7 @@ write_launch_config_snapshot() {
         FIXED_EVAL_MANIFEST FIXED_EVAL_SEED FIXED_EVAL_STEPS
         FIXED_EVAL_GENERATIONS FIXED_EVAL_BATCH_SIZE FIXED_EVAL_SELECTION STOP_AFTER_STEP KEEP_BEST_CHECKPOINTS DIFFICULTY_WEIGHTS
         USE_DUAL_ADAPTER USE_DDP DEEPSPEED_CONFIG USE_VLLM VLLM_MODE PORT
+        OPTIMIZER MUON_LR MUON_MOMENTUM MUON_WEIGHT_DECAY
         TENSOR_PARALLEL_SIZE DATA_PARALLEL_SIZE VLLM_GPU_MEM_UTIL
         PARTITION NODELIST NUM_NODES GPUS_PER_NODE CPUS_PER_TASK MEM
         LORA_RANK LORA_ALPHA LORA_TARGET_MODULES QWEN_MOE TUNE_MOE_ROUTER MOE_MAX_MEMORY_GIB
@@ -510,6 +511,12 @@ build_cmd_args() {
         --skip_buffer_size "${SKIP_BUFFER_SIZE:-0}"
     )
 
+    # Optional Muon optimizer (SFT and GRPO); Python defaults to adamw.
+    [ -n "${OPTIMIZER:-}" ] && CMD_ARGS+=(--optimizer "$OPTIMIZER")
+    [ -n "${MUON_LR:-}" ] && CMD_ARGS+=(--muon_lr "$MUON_LR")
+    [ -n "${MUON_MOMENTUM:-}" ] && CMD_ARGS+=(--muon_momentum "$MUON_MOMENTUM")
+    [ -n "${MUON_WEIGHT_DECAY:-}" ] && CMD_ARGS+=(--muon_weight_decay "$MUON_WEIGHT_DECAY")
+
     # Disable the auto-skip-from-resume helper only when explicitly requested.
     # Python defaults to ON, so we just send the negation when needed.
     if [ "$AUTO_SKIP_FROM_RESUME" == "False" ]; then
@@ -596,6 +603,7 @@ build_cmd_args() {
     echo "USE_DUAL_ADAPTER: $USE_DUAL_ADAPTER"
     echo "USE_DDP: $USE_DDP"
     echo "DEEPSPEED_CONFIG: ${DEEPSPEED_CONFIG:-(none)}"
+    echo "OPTIMIZER: ${OPTIMIZER:-adamw}"
     echo "LORA_RANK: $LORA_RANK"
     echo "LORA_ALPHA: $LORA_ALPHA"
     echo "LORA_TARGET_MODULES: ${LORA_TARGET_MODULES:-'(default: q/k/v/o_proj + gate/up/down_proj)'}"

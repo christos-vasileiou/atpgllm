@@ -315,6 +315,10 @@ def train_with_sft(
     sft_learning_rate: float = 2e-4,
     sft_extra_messages: str | None = None,
     sft_extra_fraction: float = 0.5,
+    optimizer: str = "adamw",
+    muon_lr: float | None = None,
+    muon_momentum: float = 0.95,
+    muon_weight_decay: float | None = None,
     **kwargs,
 ) -> None:
     """
@@ -655,6 +659,12 @@ def train_with_sft(
     ):
         trainer_cls = make_liger_flce_sft_trainer_class(SFTTrainer)
         print("[InklingKernels] Using LigerFusedLinearCrossEntropyLoss in SFTTrainer.")
+    if optimizer == "muon":
+        from atpgllm.training.muon import make_muon_trainer_class
+        trainer_cls = make_muon_trainer_class(
+            trainer_cls, muon_lr=muon_lr, muon_momentum=muon_momentum,
+            muon_weight_decay=muon_weight_decay,
+        )
 
     trainer = trainer_cls(
         model=model,
@@ -836,6 +846,10 @@ def train_with_grpo(
     keep_best_checkpoints: int = 0,
     difficulty_weights: str | None = None,
     grpo_buffer_seed: int = 42,
+    optimizer: str = "adamw",
+    muon_lr: float | None = None,
+    muon_momentum: float = 0.95,
+    muon_weight_decay: float | None = None,
     **kwargs,
 ) -> None:
     """
@@ -977,6 +991,9 @@ def train_with_grpo(
         raise ValueError("Fixed evaluation currently requires dual adapters, an SFT/GRPO checkpoint, and vLLM server mode")
     if deepspeed and not use_ddp:
         raise ValueError("--deepspeed requires --use_ddp (one 4-bit model copy per rank)")
+    if optimizer == "muon" and deepspeed:
+        raise ValueError("Muon optimizer is incompatible with DeepSpeed ZeRO parameter flattening; "
+                         "unset DEEPSPEED_CONFIG (use plain DDP) or use --optimizer adamw.")
 
     # PartialState is shared: its first initialization fixes the actual NCCL
     # timeout. Do this before any model/dataset helper or fixed-eval setup.
@@ -1360,6 +1377,12 @@ def train_with_grpo(
                 pass
 
             trainer_class = FixedEvalGRPOTrainer
+        if optimizer == "muon":
+            from atpgllm.training.muon import make_muon_trainer_class
+            trainer_class = make_muon_trainer_class(
+                trainer_class, muon_lr=muon_lr, muon_momentum=muon_momentum,
+                muon_weight_decay=muon_weight_decay,
+            )
         trainer = trainer_class(
             model=model,
             reward_funcs=[reward_fn],
@@ -1378,7 +1401,14 @@ def train_with_grpo(
                 fixed_manifest, eval_records, output_dir, resume_from, eval_data_state
             )
     else:
-        trainer = ToolCallingGRPOTrainer(
+        single_trainer_class = ToolCallingGRPOTrainer
+        if optimizer == "muon":
+            from atpgllm.training.muon import make_muon_trainer_class
+            single_trainer_class = make_muon_trainer_class(
+                single_trainer_class, muon_lr=muon_lr, muon_momentum=muon_momentum,
+                muon_weight_decay=muon_weight_decay,
+            )
+        trainer = single_trainer_class(
             model=model,
             reward_funcs=[reward_fn],
             args=training_args,
@@ -1437,6 +1467,7 @@ _WANDB_CONFIG_KEYS_SFT = frozenset({
     "sft_eval_steps",
     "sft_eval_per_circuit", "sft_learning_rate", "sft_extra_messages", "sft_extra_fraction",
     "save_total_limit",
+    "optimizer", "muon_lr", "muon_momentum", "muon_weight_decay",
 })
 _WANDB_CONFIG_KEYS_GRPO_ONLY = frozenset({
     "buffer_size",
@@ -1738,6 +1769,16 @@ def main() -> None:
     parser.add_argument("--deepspeed", type=str, default=_env('DEEPSPEED_CONFIG', None) or None,
                         help="GRPO: DeepSpeed JSON config (e.g. configs/ds_zero2.json). Requires --use_ddp. "
                              "Env: DEEPSPEED_CONFIG")
+    parser.add_argument("--optimizer", choices=("adamw", "muon"), default=_env("OPTIMIZER", "adamw"),
+                        help="adamw (default) or muon (MuonWithAuxAdam; not with DeepSpeed). Env: OPTIMIZER")
+    parser.add_argument("--muon_lr", type=float,
+                        default=float(_env("MUON_LR")) if _env("MUON_LR") else None,
+                        help="Muon LR for 2D matrices (default: the AdamW LR). Env: MUON_LR")
+    parser.add_argument("--muon_momentum", type=float, default=float(_env("MUON_MOMENTUM", "0.95")),
+                        help="Muon momentum. Env: MUON_MOMENTUM (default 0.95)")
+    parser.add_argument("--muon_weight_decay", type=float,
+                        default=float(_env("MUON_WEIGHT_DECAY")) if _env("MUON_WEIGHT_DECAY") else None,
+                        help="Muon weight decay (default: --weight_decay). Env: MUON_WEIGHT_DECAY")
     parser.add_argument(
         "--lora_rank",
         type=int,

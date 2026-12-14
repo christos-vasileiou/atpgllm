@@ -70,6 +70,9 @@ def _parse_args() -> argparse.Namespace:
 
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    p.add_argument("--muon-lr", type=float, default=None)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--grad-clip", type=float, default=1.0)
 
     p.add_argument("--num-queries", type=int, default=32)
@@ -178,11 +181,19 @@ def main() -> None:
     print(f"Trainable params: {n_train:,} / {n_total:,} "
           f"({100.0 * n_train / n_total:.2f}%)")
 
-    optimizer = torch.optim.AdamW(
-        trainable,
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
+    if args.optimizer == "muon":
+        from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
+
+        optimizer = build_muon_optimizer(
+            model, lr=args.lr, muon_lr=args.muon_lr, weight_decay=args.weight_decay, momentum=args.muon_momentum
+        )
+        print(f"[Muon] {summarize_muon_optimizer(optimizer)}", flush=True)
+    else:
+        optimizer = torch.optim.AdamW(
+            trainable,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
 
     # --- Data ---
     hf_stream = (

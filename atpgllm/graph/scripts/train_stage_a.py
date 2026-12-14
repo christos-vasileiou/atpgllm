@@ -47,6 +47,7 @@ from atpgllm.graph.scripts.train_retest import build_model_from_args, view_optio
 from atpgllm.graph.size.problem_view import attach_view, circuit_view
 from atpgllm.graph.stage_a_eval import build_validation_set, evaluate_stage_a, rule_baseline
 from atpgllm.training._paths import DEFAULT_SIM_CONFIG
+from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
 
 
 class RowGraphs:
@@ -100,6 +101,9 @@ def main() -> None:
     ap.add_argument("--eval-batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--muon-lr", type=float, default=None)
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--max-rows-per-circuit", type=int, default=2000)
     ap.add_argument("--eval-every", type=int, default=1000)
@@ -144,7 +148,12 @@ def main() -> None:
                                     per_circuit=args.max_rows_per_circuit,
                                     total=int(1.2 * args.steps * args.batch_size), seed=args.seed, repeat=True)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.optimizer == "muon":
+        opt = build_muon_optimizer(model, lr=args.lr, muon_lr=args.muon_lr, weight_decay=args.weight_decay,
+                                   momentum=args.muon_momentum)
+        print(f"[Muon] {summarize_muon_optimizer(opt)}", flush=True)
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     log = open(os.path.join(args.out, "metrics.jsonl"), "a", encoding="utf-8")
     log.write(json.dumps({"event": "start", "args": vars(args), "model_args": model_args,
                           "eval_graphs": len(items), "eval_rejected": dict(val_rejected),

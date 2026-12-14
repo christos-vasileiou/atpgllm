@@ -100,6 +100,9 @@ def _args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    parser.add_argument("--muon-lr", type=float, default=None)
+    parser.add_argument("--muon-momentum", type=float, default=0.95)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--gin-hidden", type=int, default=256)
     parser.add_argument("--gin-layers", type=int, default=6)
@@ -126,11 +129,19 @@ def main() -> None:
     )
     device = torch.device(args.device)
     model.to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
+    if args.optimizer == "muon":
+        from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
+
+        optimizer = build_muon_optimizer(
+            model, lr=args.lr, muon_lr=args.muon_lr, weight_decay=args.weight_decay, momentum=args.muon_momentum
+        )
+        print(f"[Muon] {summarize_muon_optimizer(optimizer)}", flush=True)
+    else:
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
 
     step = 0
     parent_stage = None

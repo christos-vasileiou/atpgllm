@@ -51,6 +51,7 @@ from atpgllm.graph.retest_qformer import (
     weighted_value_bce,
 )
 from atpgllm.training._paths import DEFAULT_SIM_CONFIG
+from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
 
 
 def load_split(labels_dir, split: str, limit: int, seed: int):
@@ -324,6 +325,9 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--text-lr", type=float, default=1e-5)
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--muon-lr", type=float, default=None)
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
     ap.add_argument("--node-dim", type=int, default=256)
     ap.add_argument("--gin-layers", type=int, default=6)
     ap.add_argument("--q-hidden", type=int, default=512)
@@ -401,7 +405,15 @@ def main() -> None:
         if args.state_cells and not GateAttributeVocab.from_dict(payload["vocab"]).has_state_cells:
             seeded = model.encoder.attr_encoder.seed_state_rows()
             print(f"init: state bin seeded from the port bin: {seeded}", flush=True)
-    opt = torch.optim.AdamW(params, weight_decay=0.01)
+    if args.optimizer == "muon":
+        specs: List[Dict[str, Any]] = [{"module": model, "lr": args.lr}]
+        if text_encoder is not None:
+            specs.append({"module": text_encoder, "lr": args.text_lr})
+        opt = build_muon_optimizer(specs, lr=args.lr, muon_lr=args.muon_lr, weight_decay=0.01,
+                                   momentum=args.muon_momentum)
+        print(f"[Muon] {summarize_muon_optimizer(opt)}", flush=True)
+    else:
+        opt = torch.optim.AdamW(params, weight_decay=0.01)
 
     log = open(os.path.join(args.out, "metrics.jsonl"), "a", encoding="utf-8")
     log.write(json.dumps({"event": "start", "args": vars(args), "train_problems": len(train_p),
