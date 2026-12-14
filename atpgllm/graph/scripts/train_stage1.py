@@ -197,6 +197,9 @@ def _parse_args() -> argparse.Namespace:
 
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    p.add_argument("--muon-lr", type=float, default=None)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--grad-clip", type=float, default=1.0)
 
     p.add_argument("--max-text-len", type=int, default=4096)
@@ -573,11 +576,23 @@ def main() -> None:
     print(f"Trainable params: {n_train:,} / {n_total:,} "
           f"({100.0 * n_train / n_total:.2f}%)")
 
-    optimizer = torch.optim.AdamW(
-        trainable,
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
+    if args.optimizer == "muon":
+        from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
+
+        optimizer = build_muon_optimizer(
+            [{"modules": [trainer.model, trainer.gtm_loss, trainer.gtg_loss], "lr": args.lr}],
+            lr=args.lr,
+            muon_lr=args.muon_lr,
+            weight_decay=args.weight_decay,
+            momentum=args.muon_momentum,
+        )
+        print(f"[Muon] {summarize_muon_optimizer(optimizer)}", flush=True)
+    else:
+        optimizer = torch.optim.AdamW(
+            trainable,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
     if resume_payload is not None:
         trainer.gtm_loss.load_state_dict(
             resume_payload["states"]["gtm_loss"], strict=True

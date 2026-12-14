@@ -175,6 +175,11 @@ case "${STAGE:?STAGE is required}" in
         ;;
 esac
 
+# Optional Muon optimizer, shared by every stage above (default: AdamW).
+[ -n "${OPTIMIZER:-}" ] && CMD+=(--optimizer "$OPTIMIZER")
+[ -n "${MUON_LR:-}" ] && CMD+=(--muon-lr "$MUON_LR")
+[ -n "${MUON_MOMENTUM:-}" ] && CMD+=(--muon-momentum "$MUON_MOMENTUM")
+
 printf 'Command:'
 printf ' %q' "${CMD[@]}"
 printf '\n'

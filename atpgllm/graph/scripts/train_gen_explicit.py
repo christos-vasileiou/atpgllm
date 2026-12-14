@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import time
@@ -40,6 +41,7 @@ from atpgllm.graph.gen_diffusion import (
     sample_diffusion_mask,
 )
 from atpgllm.training._paths import DEFAULT_SIM_CONFIG
+from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
 
 
 def _simulate_fast(sim_model: Any, vector: dict, fault: str, outputs: list) -> bool:
@@ -159,6 +161,9 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw")
+    ap.add_argument("--muon-lr", type=float, default=None)
+    ap.add_argument("--muon-momentum", type=float, default=0.95)
     ap.add_argument("--node-dim", type=int, default=256)
     ap.add_argument("--sweep-heads", type=int, default=4)
     ap.add_argument("--sweep-rounds", type=int, default=1)
@@ -239,8 +244,22 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[train_gen_explicit {args.arch}] params={n_params:,} device={device}", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.steps), eta_min=args.lr * 0.05)
+    if args.optimizer == "muon":
+        optimizer = build_muon_optimizer(
+            model, lr=args.lr, muon_lr=args.muon_lr, weight_decay=args.weight_decay, momentum=args.muon_momentum
+        )
+        print(f"[Muon] {summarize_muon_optimizer(optimizer)}", flush=True)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.optimizer == "muon" and args.muon_lr is not None and args.muon_lr != args.lr:
+        # Each group decays to 5% of its own base LR (CosineAnnealingLR's eta_min is absolute).
+        total = max(1, args.steps)
+        scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer,
+            lr_lambda=lambda step: 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(step, total) / total)),
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.steps), eta_min=args.lr * 0.05)
 
     args.out.mkdir(parents=True, exist_ok=True)
     metrics_path = args.out / "metrics.jsonl"

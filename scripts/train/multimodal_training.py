@@ -389,6 +389,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--beta", type=float, default=0.03)
     parser.add_argument("--clip-epsilon", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--optimizer", choices=("adamw", "muon"), default="adamw",
+                        help="adamw (default) or muon (MuonWithAuxAdam: Muon on hidden 2D matrices).")
+    parser.add_argument("--muon-lr", type=float, default=None,
+                        help="Muon LR for hidden 2D matrices (default: each group's AdamW LR).")
+    parser.add_argument("--muon-momentum", type=float, default=0.95)
     return parser.parse_args()
 
 
@@ -661,6 +666,8 @@ def _optimizer(
         return [p for module in modules for p in module.parameters() if p.requires_grad]
 
     encoder_lr = getattr(args, "graph_encoder_lr", None)
+    if getattr(args, "optimizer", "adamw") == "muon":
+        return _muon_optimizer(model, args, encoder_lr)
     graph_groups = (
         [(trainable(model.graph_encoder), encoder_lr), (trainable(model.q_former), args.graph_lr)]
         if encoder_lr is not None else
@@ -690,6 +697,43 @@ def _optimizer(
     # Last, so the logged rate is the adapters'.
     groups.append({"params": new_parameters, "lr": args.lr})
     return torch.optim.AdamW(groups, weight_decay=args.weight_decay)
+
+
+def _muon_optimizer(
+    model: GraphConditionedCausalLM,
+    args: argparse.Namespace,
+    encoder_lr: float | None,
+) -> torch.optim.Optimizer:
+    """MuonWithAuxAdam over the same module groups and rates as the AdamW path."""
+    from atpgllm.training.muon import build_muon_optimizer, summarize_muon_optimizer
+
+    specs: list[dict[str, Any]] = (
+        [{"module": model.graph_encoder, "lr": encoder_lr},
+         {"module": model.q_former, "lr": args.graph_lr}]
+        if encoder_lr is not None else
+        [{"modules": [model.graph_encoder, model.q_former], "lr": args.graph_lr}]
+    )
+    new_modules = [model.graph_to_llm, model.llm]
+    if model.fusion != "prefix":
+        new_modules.append(model.port_anchor.proj)
+        specs.append({"params": [model.port_anchor.alpha],
+                      "lr": getattr(args, "anchor_gate_lr", 1e-2), "force_adamw": True})
+    if not any(p.requires_grad for module in new_modules for p in module.parameters()) or not any(
+        p.requires_grad for p in model.llm.parameters()
+    ):
+        raise RuntimeError(
+            "Expected trainable projector and LoRA parameters; "
+            "check --graph-policy and adapter loading."
+        )
+    # Last, so the logged rate is the adapters'.
+    specs.append({"modules": new_modules, "lr": args.lr})
+    opt = build_muon_optimizer(
+        specs, lr=args.lr, muon_lr=getattr(args, "muon_lr", None),
+        weight_decay=args.weight_decay, momentum=getattr(args, "muon_momentum", 0.95),
+    )
+    if getattr(args, "rank", 0) == 0:
+        print(f"[Muon] {summarize_muon_optimizer(opt)}", flush=True)
+    return opt
 
 
 def _save(
