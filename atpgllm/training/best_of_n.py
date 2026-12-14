@@ -44,14 +44,24 @@ def select_spread_indices(scores, candidates: int, retained: int) -> list[int]:
 
 
 def select_rollouts(bundles, indices):
-    """Move complete trajectories together; masks/logprobs must never be reranked separately."""
+    """Move complete trajectories together; masks/logprobs must never be reranked separately.
+
+    Supports both TRL 0.26 7-tuples
+    ``(prompt_ids, completion_ids, tool_mask, completions, total_tokens, logprobs, extra_fields)``
+    and TRL 1.x 9-tuples
+    ``(prompt_ids, completion_ids, tool_mask, completions, logprobs, sampling_mask, extra_fields, images, tool_images)``.
+    """
+    is_v1_tuple = len(bundles[0]) == 9
+    list_columns = (0, 1, 2, 3, 4, 5, 7, 8) if is_v1_tuple else (0, 1, 2, 3, 5)
     columns = []
-    for column in (0, 1, 2, 3, 5):
+    for column in list_columns:
         values = [bundle[column] for bundle in bundles]
         if all(value is None for value in values):
             columns.append(None)
         elif any(value is None for value in values):
             raise ValueError("Inconsistent rollout fields across ranks")
+        elif all(isinstance(value, list) and len(value) == 0 for value in values):
+            columns.append([])
         else:
             flat = [row for value in values for row in value]
             columns.append([flat[i] for i in indices])
@@ -65,6 +75,9 @@ def select_rollouts(bundles, indices):
             extra[key] = [flat[i] for i in indices]
         else:
             extra[key] = values[0]
+    if is_v1_tuple:
+        prompt_ids, completion_ids, masks, completions, logprobs, sampling_mask, images, tool_images = columns
+        return prompt_ids, completion_ids, masks, completions, logprobs, sampling_mask, extra, images, tool_images
     prompt_ids, completion_ids, masks, completions, logprobs = columns
     total = sum(sum(mask) for mask in masks) if masks is not None else sum(map(len, completion_ids))
     return prompt_ids, completion_ids, masks, completions, total, logprobs, extra
@@ -109,18 +122,21 @@ class BestOfNTrainingMixin:
             self._ranking_candidates = False
 
         indices = select_spread_indices(scores, candidates, retained)
+        is_v1_tuple = len(bundle) == 9
         # Accelerator's object gather flattens lists, hence the one-item wrapper.
-        # The candidate token total may be a CUDA scalar; selection recomputes
-        # its denominator, so do not serialize that device tensor across ranks.
-        bundle = (*bundle[:4], 0, *bundle[5:])
+        # In TRL 0.26 (7-tuple), index 4 is a candidate token total that may be
+        # a CUDA scalar; selection recomputes its denominator so drop it here.
+        if not is_v1_tuple:
+            bundle = (*bundle[:4], 0, *bundle[5:])
         bundles = gather_object([bundle])
         selected = select_rollouts(bundles, indices)
         local_count = len(prompts)
         start = self.accelerator.process_index * local_count
         local_indices = list(range(start, start + local_count))
         local = list(select_rollouts([selected], local_indices))
-        # DAPO's loss denominator is global and counts selected model tokens only.
-        local[4] = torch.tensor(selected[4], device=self.accelerator.device)
+        if not is_v1_tuple:
+            # DAPO's loss denominator is global and counts selected model tokens only.
+            local[4] = torch.tensor(selected[4], device=self.accelerator.device)
         metrics = self._metrics["train"]
         finite_scores = [score for score in scores if math.isfinite(score)]
         for key, value in {

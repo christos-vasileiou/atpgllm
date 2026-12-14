@@ -72,7 +72,13 @@ def pin_vllm_group_port(port: int):
     if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
         raise ValueError('vLLM group port must be an integer in 1-65535')
     import functools
-    import trl.trainer.grpo_trainer as grpo_trainer
-    from trl.extras.vllm_client import VLLMClient
+    try:
+        import trl.generation.vllm_generation as vllm_mod
+        from trl.generation.vllm_client import VLLMClient
 
-    grpo_trainer.VLLMClient = functools.partial(VLLMClient, group_port=port)
+        vllm_mod.VLLMClient = functools.partial(VLLMClient, group_port=port)
+    except ImportError:
+        import trl.trainer.grpo_trainer as grpo_trainer
+        from trl.extras.vllm_client import VLLMClient
+
+        grpo_trainer.VLLMClient = functools.partial(VLLMClient, group_port=port)

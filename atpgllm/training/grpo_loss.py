@@ -2,15 +2,21 @@
 
 from pathlib import Path
 
+from atpgllm.training.trl_compat import is_trl_v1
+
 
 class GenerationBatchLossMixin:
     """Average generation-batch token means over an optimizer update.
 
-    TRL's DAPO/CISPO denominator covers one generation batch, which is split
+    TRL 0.26's DAPO/CISPO denominator covers one generation batch, which is split
     into ``steps_per_generation`` microbatches. The base trainer deliberately
     bypasses Transformers' accumulation division. Scale each contribution by
     generation_steps / accumulation_steps so accumulating several generation
     batches averages their objectives instead of summing them.
+
+    TRL 1.x already rescales the DAPO/CISPO normalizer by
+    ``current_gradient_accumulation_steps / steps_per_generation``, so this
+    mixin skips the extra factor on TRL >= 1.0 to avoid double-dividing.
 
     This is an average of generation-batch token means, not token weighting
     over every generation batch combined. It preserves bounded rollout memory.
@@ -20,7 +26,7 @@ class GenerationBatchLossMixin:
 
     def _compute_loss(self, model, inputs):
         loss = super()._compute_loss(model, inputs)
-        if self.model.training and self.loss_type in ("dapo", "cispo"):
+        if self.model.training and self.loss_type in ("dapo", "cispo") and not is_trl_v1():
             accumulation = self.current_gradient_accumulation_steps
             factor = self.args.steps_per_generation / accumulation
             self._metrics["train"].setdefault("loss/accumulation_scale", []).append(factor)

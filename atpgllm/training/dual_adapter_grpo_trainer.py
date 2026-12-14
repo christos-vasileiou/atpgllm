@@ -85,6 +85,15 @@ from atpgllm.training.gdpo import (
 )
 from atpgllm.training.grpo_loss import GenerationBatchLossMixin
 from atpgllm.training.best_of_n import BestOfNTrainingMixin
+from atpgllm.training.trl_compat import (
+    build_vllm_generate_sampling_params,
+    flatten_vllm_logprobs,
+    is_trl_v1,
+    normalize_logged_completions_for_wandb,
+    prepare_train_dataset_for_trl_init,
+    sync_trl_v1_trainer_attrs,
+    vllm_lora_server_init_context,
+)
 
 # Adapter name constants
 REFERENCE_ADAPTER_NAME = "reference"
@@ -92,15 +101,18 @@ POLICY_ADAPTER_NAME = "policy"
 
 from contextlib import nullcontext
 from accelerate.utils import broadcast_object_list, gather, gather_object
-from trl.data_utils import (
-    apply_chat_template,
-    is_conversational,
-    prepare_multimodal_messages_vllm,
-)
+try:
+    from trl.data_utils import prepare_multimodal_messages_vllm
+except ImportError:
+    from trl.data_utils import prepare_multimodal_messages as prepare_multimodal_messages_vllm
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from trl.models import unwrap_model_for_generation
-from vllm import SamplingParams
-from vllm.sampling_params import GuidedDecodingParams
+try:
+    from vllm import SamplingParams
+    from vllm.sampling_params import GuidedDecodingParams
+except ImportError:
+    SamplingParams = None
+    GuidedDecodingParams = None
 
 def _to_full_tensor(tensor: torch.Tensor) -> torch.Tensor:
     """Gather a PyTorch DTensor (FSDP2) onto a local tensor, or detach a regular tensor."""
@@ -129,9 +141,13 @@ def export_combined_dual_adapter(
     unwrapped = model.module if hasattr(model, "module") else model
     peft_configs = getattr(unwrapped, "peft_config", {}) or {}
     if adapter_names is None:
-        adapter_names = [n for n in (REFERENCE_ADAPTER_NAME, POLICY_ADAPTER_NAME) if n in peft_configs]
+        active = getattr(unwrapped, "active_adapters", None)
+        if isinstance(active, str):
+            active = [active]
+        if active:
+            adapter_names = [n for n in active if n in peft_configs]
         if not adapter_names:
-            adapter_names = list(peft_configs.keys())
+            adapter_names = [POLICY_ADAPTER_NAME] if POLICY_ADAPTER_NAME in peft_configs else list(peft_configs.keys())
 
     state_dict: dict[str, torch.Tensor] = {}
     ranks_seen: set[int] = set()
@@ -346,16 +362,36 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         # peft_config=None prevents the parent from calling merge_and_unload().
         # tools=None because TRL's built-in tool support is incompatible with
         # our custom multi-turn tool loop; we handle tools ourselves below.
-        super().__init__(
-            model=model,
-            reward_funcs=reward_funcs,
-            args=args,
-            train_dataset=train_dataset,
-            processing_class=processing_class,
-            tools=None,        # CRITICAL: Don't pass tools! Current transformers and trl versions don't support it.
-            peft_config=None,  # CRITICAL: Don't pass peft_config to prevent merge!
-            **kwargs,
-        )
+        # TRL 1.x tries to clone model.peft_config["default"] into a third "ref"
+        # adapter whenever is_peft_model(model) and args.beta != 0.0. We already
+        # manage frozen "reference" + trainable "policy" adapters (switching via
+        # _patch_disable_adapter), so hide beta during super().__init__ and
+        # restore it immediately afterward.
+        orig_beta = getattr(args, "beta", 0.0) if args is not None else 0.0
+        suppress_trl_ref_clone = is_trl_v1() and args is not None and orig_beta != 0.0
+        init_train_dataset, restore_train_dataset = prepare_train_dataset_for_trl_init(train_dataset)
+        if suppress_trl_ref_clone:
+            args.beta = 0.0
+        try:
+            with vllm_lora_server_init_context(args):
+                super().__init__(
+                    model=model,
+                    reward_funcs=reward_funcs,
+                    args=args,
+                    train_dataset=init_train_dataset,
+                    processing_class=processing_class,
+                    tools=None,        # CRITICAL: Don't pass tools! Current transformers and trl versions don't support it.
+                    peft_config=None,  # CRITICAL: Don't pass peft_config to prevent merge!
+                    **kwargs,
+                )
+        finally:
+            if suppress_trl_ref_clone:
+                args.beta = orig_beta
+        if suppress_trl_ref_clone:
+            self.beta = orig_beta
+        if restore_train_dataset:
+            self.train_dataset = train_dataset
+        sync_trl_v1_trainer_attrs(self)
 
         # ── Phase 5: Set up async reward infrastructure & tool state ──
         # If any reward function is an async coroutine, spin up a dedicated
@@ -509,12 +545,7 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         logits_to_keep,
         batch_size=None,
         compute_entropy=False,
-        pixel_values=None,
-        image_grid_thw=None,
-        num_images=None,
-        pixel_attention_mask=None,
-        image_sizes=None,
-        token_type_ids=None,
+        **kwargs,
         ):
         """
         Get per-token log probabilities and entropies.
@@ -538,18 +569,13 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             model_to_use = model
 
         return super()._get_per_token_logps_and_entropies(
-            model=model_to_use, 
-            input_ids=input_ids, 
-            attention_mask=attention_mask, 
-            logits_to_keep=logits_to_keep, 
-            batch_size=batch_size, 
-            compute_entropy=compute_entropy, 
-            pixel_values=pixel_values, 
-            image_grid_thw=image_grid_thw, 
-            num_images=num_images, 
-            pixel_attention_mask=pixel_attention_mask, 
-            image_sizes=image_sizes, 
-            token_type_ids=token_type_ids
+            model=model_to_use,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            logits_to_keep=logits_to_keep,
+            batch_size=batch_size,
+            compute_entropy=compute_entropy,
+            **kwargs,
         )
     
     def _compute_reference_logps(
@@ -568,13 +594,13 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         unwrapped_model = self.accelerator.unwrap_model(self.model)
         
         with self._use_sft_adapter_only(unwrapped_model):
-            ref_per_token_logps, _ = self._get_per_token_logps_and_entropies(
+            ref_per_token_logps = self._get_per_token_logps_and_entropies(
                 self.model,
                 prompt_completion_ids,
                 attention_mask,
                 logits_to_keep,
                 **forward_kwargs,
-            )
+            )[0]
         
         return ref_per_token_logps
 
@@ -706,6 +732,11 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             print(f"[DualAdapterGRPOTrainer] Could not check world_size for resume: {exc}")
 
+    def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
+        if getattr(self, "log_completions", False) and self.accelerator.is_main_process:
+            normalize_logged_completions_for_wandb(getattr(self, "_logs", None))
+        return super().log(logs, start_time)
+
     @profiling_decorator
     def _move_model_to_vllm(self):
         """
@@ -735,10 +766,13 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 )
             )
             lora_name = os.environ.get("VLLM_LORA_ADAPTER_NAME", "atpg_policy")
+            # Only the policy adapter is active on the trainer (initialized as a copy
+            # of reference with tau=1.0 and selected via model.set_adapter("policy")).
+            # Summing [reference, policy] doubles the SFT delta (2x LoRA weights).
             export_combined_dual_adapter(
                 self.model,
                 sync_dir,
-                adapter_names=[self._ref_adapter_name, self._policy_adapter_name],
+                adapter_names=[self._policy_adapter_name],
                 write_files=self.accelerator.is_main_process,
             )
             if self.accelerator.is_main_process:
@@ -1538,7 +1572,7 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             self._metrics[mode]["completions/min_length"].append(agg_completion_lengths.float().min().item())
             self._metrics[mode]["completions/max_length"].append(agg_completion_lengths.float().max().item())
 
-            eos_and_pad = [self.eos_token_id, self.pad_token_id]
+            eos_and_pad = [*(getattr(self, "eos_token_ids", None) or [self.eos_token_id]), self.pad_token_id]
             is_truncated = torch.tensor([ids[-1] not in eos_and_pad for ids in completion_ids], device=device)
             agg_is_truncated = self.accelerator.gather(is_truncated)
             self._metrics[mode]["completions/clipped_ratio"].append(agg_is_truncated.float().mean().item())
@@ -1576,6 +1610,18 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 self._metrics[mode]["generation/tokens_per_sec"].append(round(gen_tokens_per_sec, 2))
                 self._metrics[mode]["generation/total_time_sec"].append(round(generation_elapsed, 3))
 
+            if is_trl_v1():
+                return (
+                    prompt_ids,
+                    completion_ids,
+                    tool_mask,
+                    completions,
+                    logprobs,
+                    None,
+                    extra_fields,
+                    None,
+                    [],
+                )
             return (
                 prompt_ids,
                 completion_ids,
@@ -2020,24 +2066,16 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             else:
                 formatted_prompts = all_prompts
 
-            sampling_params = {
-                "n": 1,
-                "repetition_penalty": self.repetition_penalty,
-                "temperature": self.temperature,
-                "top_p": self.top_p,
-                "top_k": -1 if self.top_k is None else self.top_k,
-                "min_p": 0.0 if self.min_p is None else self.min_p,
-                "max_tokens": effective_max_tokens,
-                "guided_decoding_regex": self.guided_decoding_regex,
-                "generation_kwargs": self.args.generation_kwargs,
-            }
+            sampling_params = build_vllm_generate_sampling_params(
+                self, n=1, max_tokens=effective_max_tokens
+            )
             output = self.vllm_client.generate(
                 prompts=formatted_prompts, **sampling_params
             )
             payload = (
                 output["prompt_ids"],
                 output["completion_ids"],
-                output["logprobs"],
+                flatten_vllm_logprobs(output["logprobs"]),
             )
         elif self.accelerator.is_main_process:
             payload = ([], [], [])
@@ -2111,17 +2149,9 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                     ordered_set_of_prompts = all_prompts[::num_generations]
 
                     effective_max_tokens = max_tokens_override if max_tokens_override is not None else self.max_completion_length
-                    sampling_params = {
-                        "n": num_generations,
-                        "repetition_penalty": self.repetition_penalty,
-                        "temperature": self.temperature,
-                        "top_p": self.top_p,
-                        "top_k": -1 if self.top_k is None else self.top_k,
-                        "min_p": 0.0 if self.min_p is None else self.min_p,
-                        "max_tokens": effective_max_tokens,
-                        "guided_decoding_regex": self.guided_decoding_regex,
-                        "generation_kwargs": self.args.generation_kwargs,
-                    }
+                    sampling_params = build_vllm_generate_sampling_params(
+                        self, n=num_generations, max_tokens=effective_max_tokens
+                    )
                     with profiling_context(self, "vLLM.generate"):
                         if self.rollout_func is not None:
                             rollout_prompts = ordered_set_of_prompts
@@ -2155,9 +2185,20 @@ class DualAdapterGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                             else:
                                 output = self.vllm_client.generate(prompts=ordered_set_of_prompts, **sampling_params)
                         # Extract required fields and collect any extra fields for reward functions
-                        required_keys = {"prompt_ids", "completion_ids", "logprobs"}
+                        required_keys = {
+                            "prompt_ids",
+                            "completion_ids",
+                            "logprobs",
+                            "logprob_token_ids",
+                            "sampling_mask",
+                        }
                         extra_fields = {k: v for k, v in output.items() if k not in required_keys}
-                        payload = (output["prompt_ids"], output["completion_ids"], output["logprobs"], extra_fields)
+                        payload = (
+                            output["prompt_ids"],
+                            output["completion_ids"],
+                            flatten_vllm_logprobs(output["logprobs"]),
+                            extra_fields,
+                        )
                 else:
                     payload = None
 

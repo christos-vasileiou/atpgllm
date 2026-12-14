@@ -107,6 +107,13 @@ if [ -n "${SBATCH_DEPENDENCY:-}" ]; then
     SBATCH_FLAGS+=(--dependency="$SBATCH_DEPENDENCY")
 fi
 
+# Slurm email notifications. The address comes from the environment (for
+# example an export in ~/.bashrc on the cluster), so it never lands in git.
+# A config can set JOB_MAIL_USER="" to turn mail off for one launch.
+if [ -n "${JOB_MAIL_USER:-}" ]; then
+    SBATCH_FLAGS+=(--mail-type="${JOB_MAIL_TYPE:-BEGIN,END,FAIL}" --mail-user="$JOB_MAIL_USER")
+fi
+
 echo "sbatch resource overrides (from config):"
 echo "  ${SBATCH_FLAGS[*]}"
 

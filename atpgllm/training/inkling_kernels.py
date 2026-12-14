@@ -162,11 +162,24 @@ def _inkling_flex_attention_impl(
     return apply_exact_lse_sink_gate(out, lse, sinks).transpose(1, 2).contiguous()
 
 
+# The four mask_mod definitions in build_inkling_block_mask times grad on/off already
+# reach dynamo's default recompile_limit of 8. Past the limit dynamo runs flex_attention
+# eagerly, and eager flex_attention under non-reentrant gradient checkpointing raises
+# "Detected that you are using FX to symbolically trace a dynamo-optimized function"
+# (juno 579347, 579357). Allow more entries, and fail with dynamo's own message if
+# they still run out.
+_INKLING_FLEX_RECOMPILE_LIMIT = 64
+
+
 @lru_cache(maxsize=2)
 def _get_compiled_inkling_flex_attention(compile_kernel: bool = True):
     _ensure_python_headers_for_triton()
     if not compile_kernel:
         return _inkling_flex_attention_impl
+    from torch._dynamo import config as dynamo_config
+
+    dynamo_config.recompile_limit = max(dynamo_config.recompile_limit, _INKLING_FLEX_RECOMPILE_LIMIT)
+    dynamo_config.fail_on_recompile_limit_hit = True
     return torch.compile(_inkling_flex_attention_impl, dynamic=True)
 
 
@@ -435,11 +448,18 @@ def patch_inkling_flex_attention(
                     if ctx is not None:
                         pad_mask_2d = ctx["pad_mask_2d"]
                         bm_cache = ctx["block_masks"]
+                    elif attention_mask is not None and attention_mask.ndim == 4:
+                        pad_mask_2d = _extract_pad_mask_from_4d(attention_mask)
+                        bm_cache = None
+                    elif conv_mask is not None and isinstance(conv_mask, Tensor) and conv_mask.ndim == 2:
+                        # Under gradient checkpointing, recomputation runs after TextModel.forward
+                        # cleared _inkling_flex_ctx. Recover the exact same 2D pad mask from
+                        # conv_mask (= mask_dict["linear_attention"]) so forward and recomputation
+                        # build identical BlockMasks and save identical tensors.
+                        pad_mask_2d = conv_mask.bool()
+                        bm_cache = None
                     else:
-                        if attention_mask is not None and attention_mask.ndim == 4:
-                            pad_mask_2d = _extract_pad_mask_from_4d(attention_mask)
-                        else:
-                            pad_mask_2d = None
+                        pad_mask_2d = None
                         bm_cache = None
 
                     key_in = hidden_states if key_hidden_states is None else key_hidden_states

@@ -33,15 +33,19 @@ from accelerate.utils import broadcast_object_list, gather, gather_object
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from trl import GRPOTrainer
-from trl.data_utils import (
-    apply_chat_template,
-    is_conversational,
-    prepare_multimodal_messages_vllm,
-)
+from trl.data_utils import apply_chat_template, is_conversational
+try:
+    from trl.data_utils import prepare_multimodal_messages_vllm
+except ImportError:
+    from trl.data_utils import prepare_multimodal_messages as prepare_multimodal_messages_vllm
 from trl.extras.profiling import profiling_context, profiling_decorator
 from trl.models import unwrap_model_for_generation
-from vllm import SamplingParams
-from vllm.sampling_params import GuidedDecodingParams
+try:
+    from vllm import SamplingParams
+    from vllm.sampling_params import GuidedDecodingParams
+except ImportError:
+    SamplingParams = None
+    GuidedDecodingParams = None
 
 from contextlib import nullcontext
 
@@ -63,6 +67,15 @@ from atpgllm.training.gdpo import (
 )
 from atpgllm.training.grpo_loss import GenerationBatchLossMixin
 from atpgllm.training.best_of_n import BestOfNTrainingMixin
+from atpgllm.training.trl_compat import (
+    build_vllm_generate_sampling_params,
+    flatten_vllm_logprobs,
+    is_trl_v1,
+    normalize_logged_completions_for_wandb,
+    prepare_train_dataset_for_trl_init,
+    sync_trl_v1_trainer_attrs,
+    vllm_lora_server_init_context,
+)
 
 
 class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRPOTrainer):
@@ -105,15 +118,20 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 fn.__name__: fn for fn in tool_functions
             }
 
-        super().__init__(
-            model=model,
-            reward_funcs=reward_funcs,
-            args=args,
-            train_dataset=train_dataset,
-            processing_class=processing_class,
-            tools=None,
-            **kwargs,
-        )
+        init_train_dataset, restore_train_dataset = prepare_train_dataset_for_trl_init(train_dataset)
+        with vllm_lora_server_init_context(args):
+            super().__init__(
+                model=model,
+                reward_funcs=reward_funcs,
+                args=args,
+                train_dataset=init_train_dataset,
+                processing_class=processing_class,
+                tools=None,
+                **kwargs,
+            )
+        if restore_train_dataset:
+            self.train_dataset = train_dataset
+        sync_trl_v1_trainer_attrs(self)
 
         self._has_async_reward_funcs = any(
             asyncio.iscoroutinefunction(func) for func in self.reward_funcs
@@ -193,6 +211,11 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
         bucket.setdefault("gdpo/missing_row_fraction", []).append(
             (~result.valid_rows).float().mean().item()
         )
+
+    def log(self, logs: dict[str, float], start_time: Optional[float] = None) -> None:
+        if getattr(self, "log_completions", False) and self.accelerator.is_main_process:
+            normalize_logged_completions_for_wandb(getattr(self, "_logs", None))
+        return super().log(logs, start_time)
 
     @profiling_decorator
     def _move_model_to_vllm(self):
@@ -523,7 +546,7 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 agg_completion_lengths.float().max().item()
             )
 
-            eos_and_pad = [self.eos_token_id, self.pad_token_id]
+            eos_and_pad = [*(getattr(self, "eos_token_ids", None) or [self.eos_token_id]), self.pad_token_id]
             is_truncated = torch.tensor(
                 [ids[-1] not in eos_and_pad for ids in completion_ids], device=device
             )
@@ -577,6 +600,18 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                 self._metrics[mode]["generation/tokens_per_sec"].append(round(gen_tokens_per_sec, 2))
                 self._metrics[mode]["generation/total_time_sec"].append(round(generation_elapsed, 3))
 
+            if is_trl_v1():
+                return (
+                    prompt_ids,
+                    completion_ids,
+                    tool_mask,
+                    completions,
+                    logprobs,
+                    None,
+                    extra_fields,
+                    None,
+                    [],
+                )
             return (
                 prompt_ids,
                 completion_ids,
@@ -908,22 +943,14 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
             else:
                 formatted_prompts = all_prompts
 
-            sampling_params = {
-                "n": 1,
-                "repetition_penalty": self.repetition_penalty,
-                "temperature": self.temperature,
-                "top_p": self.top_p,
-                "top_k": -1 if self.top_k is None else self.top_k,
-                "min_p": 0.0 if self.min_p is None else self.min_p,
-                "max_tokens": effective_max_tokens,
-                "guided_decoding_regex": self.guided_decoding_regex,
-                "generation_kwargs": self.args.generation_kwargs,
-            }
+            sampling_params = build_vllm_generate_sampling_params(
+                self, n=1, max_tokens=effective_max_tokens
+            )
             output = self.vllm_client.generate(prompts=formatted_prompts, **sampling_params)
             payload = (
                 output["prompt_ids"],
                 output["completion_ids"],
-                output["logprobs"],
+                flatten_vllm_logprobs(output["logprobs"]),
             )
         elif self.accelerator.is_main_process:
             payload = ([], [], [])
@@ -979,17 +1006,9 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                         if max_tokens_override is not None
                         else self.max_completion_length
                     )
-                    sampling_params = {
-                        "n": num_generations,
-                        "repetition_penalty": self.repetition_penalty,
-                        "temperature": self.temperature,
-                        "top_p": self.top_p,
-                        "top_k": -1 if self.top_k is None else self.top_k,
-                        "min_p": 0.0 if self.min_p is None else self.min_p,
-                        "max_tokens": effective_max_tokens,
-                        "guided_decoding_regex": self.guided_decoding_regex,
-                        "generation_kwargs": self.args.generation_kwargs,
-                    }
+                    sampling_params = build_vllm_generate_sampling_params(
+                        self, n=num_generations, max_tokens=effective_max_tokens
+                    )
                     with profiling_context(self, "vLLM.generate"):
                         if self.rollout_func is not None:
                             rollout_prompts = ordered_set_of_prompts
@@ -1021,12 +1040,18 @@ class ToolCallingGRPOTrainer(BestOfNTrainingMixin, GenerationBatchLossMixin, GRP
                                 output = self.vllm_client.generate(
                                     prompts=ordered_set_of_prompts, **sampling_params
                                 )
-                        required_keys = {"prompt_ids", "completion_ids", "logprobs"}
+                        required_keys = {
+                            "prompt_ids",
+                            "completion_ids",
+                            "logprobs",
+                            "logprob_token_ids",
+                            "sampling_mask",
+                        }
                         extra_fields = {k: v for k, v in output.items() if k not in required_keys}
                         payload = (
                             output["prompt_ids"],
                             output["completion_ids"],
-                            output["logprobs"],
+                            flatten_vllm_logprobs(output["logprobs"]),
                             extra_fields,
                         )
                 else:
